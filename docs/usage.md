@@ -19,6 +19,7 @@ freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model 
 freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
 freehand skills           # the skills a session here is told about
 freehand web              # the same sessions in a browser window (see below)
+freehand acp              # serve the Agent Client Protocol, for an editor that starts Freehand (see below)
 freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
@@ -172,6 +173,36 @@ context before that, and a session without servers starts as it always did.
 
 A server is started (or connected to) for each call, with your permissions, like any other command. Tools are all
 this client asks a server for; a server's own requests (sampling, roots, elicitation) are declined. A repository cannot add servers.
+
+## In an editor (Agent Client Protocol)
+
+`freehand acp` makes Freehand an [Agent Client Protocol](https://agentclientprotocol.com) agent: an editor that
+speaks ACP starts it and talks to it over standard input and output. In Zed, add it under `agent_servers` in
+`settings.json`, then start a thread with it from the Agent Panel:
+
+```json
+{"agent_servers": {"Freehand": {"type": "custom", "command": "freehand", "args": ["acp"], "env": {}}}}
+```
+
+Each thread is a Freehand session like any other: it is in `freehand sessions`, the terminal and the browser open it,
+and the editor can list, load (with its history), resume and close them. What the model sees does not change: the
+same prompt, one bash tool, the same context in the first message. In the editor:
+
+- each command shows as a tool call, with its description as the title and its output as it runs;
+- the model and the reasoning effort are settings of the thread; a change made while the model works applies once it
+  is done;
+- your commands and skills are offered after `/`;
+- files you attach are named by path, or included with their text; images are sent as images;
+- stopping the thread stops the running command, as Esc does in the terminal.
+
+The MCP servers the editor passes are kept with that session (`mcp_servers.json` in the session's folder, readable
+only by you) and reached like yours: the model is told their names and runs `freehand mcp` from bash. Servers over
+stdio and HTTP are supported, not the older SSE transport.
+
+There are no permission prompts here either: Freehand never asks the editor before running a command. A folder you
+have not said you trust keeps its `AGENTS.md` and skills out, as everywhere else; run `freehand` there once to
+answer. Without a sign-in or key, the editor's new thread is refused with what to run (`freehand login`). Zed shows
+the messages it exchanges with an agent with `dev: open acp logs`.
 
 ## In a browser, and the desktop app
 
