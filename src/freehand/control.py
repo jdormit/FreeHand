@@ -302,6 +302,7 @@ class Controller:
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
+                "connection_id": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
@@ -648,11 +649,12 @@ class Controller:
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
         pending, self.pending = self.pending, {}
+        connection = pending.pop("connection", None)
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
             if key == "reasoning_effort":
                 value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
             try:
-                self.configure(key, value)
+                self.configure(key, value, connection if key == "model" else None)
             except ControlError as exc:
                 return str(exc)
         return None
@@ -1054,9 +1056,12 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
-    def configure(self, key: str, value: Any) -> None:
+    def configure(self, key: str, value: Any, connection: str | None = None) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
-        works, it is set when the turn is over: a turn does not change model halfway."""
+        works, it is set when the turn is over: a turn does not change model halfway. A model with *connection*
+        (another saved connection's id) moves the session to that connection; new sessions keep their default."""
+        if connection is not None and (key != "model" or not isinstance(connection, str) or not connection):
+            raise ControlError("A connection goes with a model.")
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
@@ -1077,13 +1082,26 @@ class Controller:
         with self.lock:
             if self.busy:
                 self.pending[key] = value
+                if key == "model":
+                    self.pending.pop("connection", None)
+                    if connection is not None:
+                        self.pending["connection"] = connection
                 return
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
-            if route and route["provider"] != self.agent.provider.name:
+            if connection is not None and connection != (self.agent.cfg.get("connection_id") or "current"):
+                from freehand import connections
+                from freehand.workbench import WorkbenchError
+                try:
+                    route = connections.session_route(connection, value, self.cwd)
+                except WorkbenchError as exc:
+                    raise ControlError(str(exc)) from None
+            elif route and route["provider"] == self.agent.provider.name:
+                route = None
+            if route:
                 try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
                     self.agent.switch_api(value, **route)
                 except ValueError as exc:

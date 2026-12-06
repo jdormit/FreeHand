@@ -1,7 +1,7 @@
-"""On the new-session page the model picker lists the other saved connections' models in groups, and picking one
-makes that connection the default. Inside a conversation the picker stays limited to that conversation's
-connection, and with one connection the rows, their order and how a pick works are unchanged (the picker's
-combobox accessibility attributes are new in every picker)."""
+"""The model picker lists the other saved connections' models in groups. On the new-session page picking one makes
+that connection the default; inside a conversation it moves only that conversation to the connection. With one
+connection the rows, their order and how a pick works are unchanged (the picker's combobox accessibility attributes
+are new in every picker)."""
 from __future__ import annotations
 
 import json
@@ -86,16 +86,16 @@ def clean(page):
     assert not page.console_errors, page.console_errors
 
 
-def test_groups_appear_only_on_the_new_session_page_with_two_or_more_connections(client, chrome_page, monkeypatch):
+def test_groups_appear_with_two_or_more_connections(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
     sid = wb.create(client)
     start(page, client, sid)
-    assert mp.picker(page) == [CLAUDE, "shared"]
-    # a conversation: no groups box at all — the rows, their order and how a pick works are as they always were
-    assert page.eval("document.querySelector('.pop.models .model-groups') === null")
-    assert page.eval("document.getElementById('model-groups') === null")
-    assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == "model-list"
+    # a conversation lists the other connections too: every one but its own
+    open_picker(page, 3)
+    page.wait_for("document.querySelectorAll('.model-groups button').length === 6")
+    assert {g["name"] for g in groups(page)} == {CURRENT_NAME, "B", "C"}
+    page.eval("closeMenus()")
     new_page(page)
     open_picker(page, 3)
     page.wait_for("document.querySelectorAll('.model-groups button').length === 6")
@@ -168,6 +168,28 @@ def test_clicking_a_groups_row_activates_that_connection_for_the_first_message(c
     assert cfg["provider"] == "openai-chat" and cfg["reasoning_effort"] == "high"
     assert page.eval("view.state.model_calls") == 0
     assert page.eval(f"recall('freehand.recentModels', []).includes({json.dumps(DEEPSEEK[1])})")
+    clean(page)
+
+
+def test_a_group_row_in_a_conversation_moves_only_that_conversation(client, chrome_page, monkeypatch):
+    page = chrome_page
+    a, b, c = services(client, monkeypatch)
+    sid = wb.create(client)
+    start(page, client, sid)
+    open_picker(page, 3)
+    page.wait_for("document.querySelectorAll('.model-groups button').length === 6")
+    choose_group(page, b, DEEPSEEK[1])
+    cfg = client.hub.controller(sid).agent.cfg
+    assert (cfg["connection_id"], cfg["api_base"], cfg["provider"], cfg["model"]) == (
+        b, B_BASE, "openai-chat", DEEPSEEK[1])
+    assert client.hub.controller(sid).agent.provider.name == "openai-chat"
+    assert json.loads((client.hub.controller(sid).dir / "config.json").read_text())["connection_id"] == b
+    toasts = page.eval("[...document.querySelectorAll('.toast')].map((t) => t.textContent)")
+    assert f"This conversation now uses B with {DEEPSEEK[1]}" in toasts
+    assert wb.get(client, "connections")[1]["active"] == a     # new conversations keep the default
+    # the conversation's own list is now B's, and A is a group
+    assert sorted(mp.picker(page)) == sorted([*DEEPSEEK, "shared"])
+    page.wait_for("[...document.querySelectorAll('.pop.models .model-group h3')].some((h) => h.textContent === 'A')")
     clean(page)
 
 

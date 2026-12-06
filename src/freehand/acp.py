@@ -35,6 +35,8 @@ PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR =
 AUTH_REQUIRED, NOT_FOUND = -32000, -32002
 # How a Freehand turn ended, as an ACP stop reason; any other status is an error of the prompt request.
 TRUST = "trust"
+# the value of a model another saved connection serves: picking it moves the session to that connection
+OTHER_CONNECTION = "freehand-connection:"
 STOP_REASONS = {"replied": "end_turn", "done": "end_turn", "interrupted": "cancelled",
                 "stopped_refusal": "refusal", "stopped_max_turns": "max_turn_requests"}
 
@@ -133,6 +135,7 @@ class Session:
         self.tool: dict[str, Any] | None = None       # the bash command running: its id, command and output so far
         self.ended: dict[str, Any] | None = None      # the last turn_end of this prompt
         self.models: list[str] = []
+        self.others: list[tuple[dict[str, Any], list[str]]] = []   # the other saved connections and their models
         self.prompted = False                         # a prompt was sent: the first message's context is settled
         # Prompts take turns in the order they came: a ticket each, served in order; a cancel drops those waiting.
         self.turns = threading.Condition()
@@ -236,8 +239,11 @@ class Session:
         cfg, pending = self.c.agent.cfg, self.c.pending
         model = str(pending.get("model") or cfg.get("model") or "")
         models = list(dict.fromkeys([model, *self.models])) if model else list(self.models)
+        choices = [{"value": m, "name": m} for m in models]
+        choices += [{"value": f"{OTHER_CONNECTION}{c['id']}:{m}", "name": f"{m} ({c['name']})"}
+                    for c, found in self.others for m in found]
         options = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
-                    "options": [{"value": m, "name": m} for m in models]}]
+                   "options": choices}]
         efforts = session.model_efforts(cfg, model)
         if efforts:
             effort = str(pending.get("reasoning_effort") or cfg.get("reasoning_effort") or "")
@@ -268,16 +274,20 @@ class Session:
         self.update({"sessionUpdate": "available_commands_update", "availableCommands": self.commands()})
 
     def find_models(self) -> None:
-        """The models this connection offers: its saved list, or the service's (asked in the background, since that
-        is a network call); the editor is told when the list changes."""
+        """The models this connection offers (its saved list, or the service's), then those of the other saved
+        connections, asked in the background since that is a network call; the editor is told when they change."""
         def fetch() -> None:
+            cfg = dict(self.c.agent.cfg)
             try:
-                found = [m for m in ui.offered_models(self.c.agent.cfg) if isinstance(m, str) and m]
+                found = [m for m in ui.offered_models(cfg) if isinstance(m, str) and m]
             except Exception:  # noqa: BLE001  (no key, no network: the current model is still offered)
+                found = []
+            others = [(c, [m for m in got if isinstance(m, str) and m])
+                      for c, got in ui.other_models(cfg, self.c.cwd) if isinstance(got, list)]
+            if self.c.closed or (found or self.models) == self.models and others == self.others:
                 return
-            if found and found != self.models and not self.c.closed:
-                self.models = found
-                self.update({"sessionUpdate": "config_option_update", "configOptions": self.config_options()})
+            self.models, self.others = found or self.models, others
+            self.update({"sessionUpdate": "config_option_update", "configOptions": self.config_options()})
         threading.Thread(target=fetch, name="freehand-acp-models", daemon=True).start()
 
     def trusted(self) -> bool:
@@ -583,10 +593,17 @@ class Agent:
         if key == TRUST:
             s.set_trust(str(value))
             return {"configOptions": s.config_options()}
+        connection = None
+        if key == "model" and str(value).startswith(OTHER_CONNECTION):
+            connection, value = str(value)[len(OTHER_CONNECTION):].split(":", 1)
         try:
-            s.c.configure(str(key), value)                     # while a turn runs: set once it is over
+            s.c.configure(str(key), value, connection)         # while a turn runs: set once it is over
         except ControlError as exc:
             raise RpcError(INVALID_PARAMS, str(exc)) from None
+        if connection is not None:                             # its own list and the others are now another's
+            s.models = [str(value)]
+            s.others = [(c, found) for c, found in s.others if c["id"] != connection]
+            s.find_models()
         if key == "model":                                     # the efforts are the new model's
             efforts = session.model_efforts(s.c.agent.cfg, str(value))
             effort = s.c.pending.get("reasoning_effort") or s.c.agent.cfg.get("reasoning_effort")

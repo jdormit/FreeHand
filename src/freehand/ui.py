@@ -2287,26 +2287,36 @@ class Interactive:
         elif cmd == "/help":
             self.help()
         elif cmd == "/model":
+            target = None                        # another saved connection, when the pick is one of its models
             if not arg:
                 models = self.models()
+                others = self.other_models()
                 current = str(self.agent.cfg["model"])
-                if models:
-                    rows = [(m, "current" if m == current else "") for m in models]
+                # this session's connection first, then each other saved connection's models, named by it
+                picks = [(None, m) for m in models] + [(c, m) for c, got in others if isinstance(got, list)
+                                                       for m in got]
+                if picks:
+                    rows = [(m, c["name"] if c else "current" if m == current else "") for c, m in picks]
                     pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
                                        subtitle="Used for this session and new ones · type a name the list "
                                                 "does not have to use it",
                                        typed=("Use “{}”", "a name the service did not list"))
                     # a typed name was asked for as it is: not asked about again
-                    arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
                     if isinstance(pick, str):
+                        arg = pick
                         self.model_cache.setdefault(
                             (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base")), []).append(pick)
+                    elif pick is not None:
+                        target, arg = picks[pick]
                 else:
                     self.say("/model NAME switches to another model.", "dim")
             elif arg != self.agent.cfg.get("model"):
                 # a typo was taken as is, saved as the default for new sessions, and the next call failed
                 known = self.models()
-                if known and arg not in known:
+                if arg not in known:                     # a model only another saved connection lists: go there
+                    target = next((c for c, got in self.other_models() if isinstance(got, list) and arg in got),
+                                  None)
+                if known and arg not in known and target is None:
                     close = difflib.get_close_matches(arg, known, n=3, cutoff=0.4)
                     rows = [(m, "") for m in close] + [(f"Use {arg} anyway", "the service did not list it"),
                                                        ("Keep " + str(self.agent.cfg["model"]), "")]
@@ -2315,9 +2325,14 @@ class Interactive:
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
             gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(arg, gw) if arg and gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                had_items = bool(self.agent.items)
+            route = None
+            if arg and target:
+                route = connections.session_route(target["id"], arg, self.cwd)
+            elif arg and gw:
+                route = session.gateway_route(arg, gw)
+                route = route if route["provider"] != self.agent.provider.name else None
+            if route:
+                had_items, old_api = bool(self.agent.items), self.agent.provider.name
                 try:                                     # e.g. GPT -> Claude: the transcript changes format
                     self.agent.switch_api(arg, **route)
                 except ValueError as exc:
@@ -2326,9 +2341,14 @@ class Interactive:
                 else:
                     for k, v in route.items():
                         self.set_session_config(k, v)
-                    if had_items:
-                        self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
-                                 "was converted and earlier reasoning left out.", "dim")
+                    converted = had_items and route["provider"] != old_api
+                    api = providers.FORMAT_NAMES.get(route["provider"], route["provider"])
+                    if target:
+                        self.say(f"This session now uses {target['name']}"
+                                 + (f"; the transcript was converted to the {api} API" if converted else "")
+                                 + ". New sessions keep the default connection (Settings in `freehand web`).", "dim")
+                    elif converted:
+                        self.say(f"Switched to the {api} API; the transcript was converted.", "dim")
             if arg:
                 effort = self.agent.cfg.get("reasoning_effort")
                 self.set_config("model", arg)
@@ -2901,6 +2921,17 @@ class Interactive:
                          "dim")
             return
 
+    def other_models(self) -> list[tuple[dict[str, Any], list[str] | str]]:
+        """The other saved connections, each with its models or why they could not be listed (see other_models)."""
+        try:
+            if not connections.others(self.agent.cfg):         # one connection: nothing to wait for
+                return []
+        except Exception:  # noqa: BLE001
+            return []
+        done, got = self.wait("Listing the models of your other connections",
+                              lambda: other_models(self.agent.cfg, self.cwd))
+        return got if done else []
+
     def models(self) -> list[str]:
         """The models to pick from. A saved list is served as it is (Settings edits show at once, before the
         per-process cache); otherwise a gateway's list can take seconds: the screen says it is being fetched (and
@@ -2960,6 +2991,29 @@ def models_scope(cfg: dict[str, Any]) -> str:
     """An opaque picker identity: connection edits invalidate lists without exposing connection details."""
     identity = (cfg.get("connection_id") or "current", models_key(cfg))
     return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+def other_models(cfg: dict[str, Any], cwd: Path) -> list[tuple[dict[str, Any], list[str] | str]]:
+    """Each saved connection other than the one *cfg* is on, with its models or, when they could not be listed,
+    why (in Freehand's own words: a service's error text can hold credentials). Fetched side by side, so one slow
+    service does not hold the others back."""
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        others = connections.others(cfg)
+    except Exception:  # noqa: BLE001  (settings that cannot be read: the session's own models are still offered)
+        return []
+
+    def one(c: dict[str, Any]) -> tuple[dict[str, Any], list[str] | str]:
+        if not c["listable"]:
+            return c, "no credentials: add them in Settings"
+        try:
+            return c, connections.offered(c["id"], cwd)
+        except Exception as exc:  # noqa: BLE001
+            return c, connections.discovery_error(exc)[1]
+    if not others:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(others))) as pool:
+        return list(pool.map(one, others))
 
 
 def list_models(cfg: dict[str, Any]) -> list[str]:
@@ -3186,10 +3240,25 @@ class JsonEvents:
 JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an event changes its meaning or loses a field
 
 
+def move_session(agent: Agent, session_dir: Path, model: str, route: dict[str, Any]) -> None:
+    """Move a session to another API or service (Agent.switch_api) and keep the move in its config.json, so it is
+    where it is resumed next time. Raises ValueError when its transcript cannot be converted."""
+    agent.switch_api(model, **route)
+    changes = {**route, "model": model}
+    changes.update(session.model_changes({**agent.cfg, **changes}, model))
+    agent.cfg.update(changes)
+    path = session_dir / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg.update(changes)
+    session._atomic_write_json(path, cfg)
+
+
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None,
+                 route: tuple[str, dict[str, Any]] | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
-    as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
+    as its next message (*overrides*: the model and effort for this run) and ends when the model replies. *route*
+    (session.flag_route) moves an earlier one to another API or service first, for good."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
     workdir = Path(agent.cfg.get("workdir") or Path.cwd())
@@ -3207,6 +3276,12 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
+            if route:
+                try:
+                    move_session(agent, session_dir, *route)
+                except ValueError as exc:
+                    console.print(Text(str(exc)))
+                    return 2, ""
             agent.cfg.update(overrides or {})
             problem = session.credentials_problem(agent.cfg)
             if problem:

@@ -337,6 +337,35 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     return cfg
 
 
+def others(cfg: dict) -> list[dict]:
+    """The saved connections other than the one a session with *cfg* is on, in Settings' order, each with whether
+    its models can be listed (a credential, or an OpenAI-compatible service, which lists without one)."""
+    data = materialize(session.read_settings())
+    mine = cfg.get("connection_id") or "current"
+    return [{"id": cid, "name": p["name"], "config": p["config"],
+             "listable": credential(p["config"])["ready"] or p["config"].get("provider") == providers.CHAT}
+            for cid, p in data["connections"].items() if cid != mine]
+
+
+def offered(cid: str, cwd: Path) -> list[str]:
+    """The models a picker offers for saved connection *cid*: its saved list, else what the service lists."""
+    from freehand import ui
+    return ui.offered_models(picker_config(cid, cwd))
+
+
+def session_route(cid: str, model: str, cwd: Path) -> dict:
+    """What Agent.switch_api takes to move a running session to saved connection *cid* with *model*. Every
+    connection setting is named (None where the connection has none), so nothing of the old connection stays."""
+    cfg = picker_config(cid, cwd)
+    if cfg.get("gateway"):
+        cfg.update(session.gateway_route(model, cfg["gateway"]))
+    route = {k: cfg.get(k) for k in session.CONNECTION_SETTINGS if k not in ("model", "reasoning_effort")}
+    route.update(accounts=cfg.get("accounts"), connection_id=cid,
+                 model_defaults={k: cfg.get(k) for k in ("reasoning_effort", "context_window", "max_output_tokens",
+                                                         "request_extra", "service_tier")})
+    return route
+
+
 def models(request: dict, cwd: Path) -> dict:
     from freehand import ui
     cfg = picker_config(request.get("id"), cwd)

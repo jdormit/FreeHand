@@ -4301,7 +4301,18 @@ const chooseModel = guard(async (picked) => {
 // "Make default" does, and keeps the picked model pending for the first message. A connection that has no default
 // model (the server's own rule: its saved model, or the provider's default) is activated with the picked model in
 // one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
+// In an open conversation the pick moves only that conversation to the connection (its transcript converted when
+// the API differs); the default for new conversations stays as it is.
 const chooseConnectionModel = guard(async (connection, model) => {
+  if (view.session) {
+    closeMenus();
+    input.focus();
+    setState((await api(at("config"), { key: "model", value: model, connection: connection.id })).state);
+    rememberModel(model);
+    toast(view.state.busy ? `${connection.name}: ${model}, from your next message`
+      : `This conversation now uses ${connection.name} with ${model}`);
+    return;
+  }
   const hasDefault = Boolean(connection.config.model || connection.default_model);
   await api("/api/workbench/connection", { operation: "activate", id: connection.id,
     ...(hasDefault ? {} : { model }) });
@@ -4353,7 +4364,8 @@ function pickModelAndEffort() {
   search.setAttribute("aria-label", "Search models");
   search.autocomplete = "off";
   // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
-  // switches the default connection, so the active row is named for assistive technology.
+  // switches the connection (the default one, or an open conversation's), so the active row is named for assistive
+  // technology.
   search.setAttribute("role", "combobox");
   search.setAttribute("aria-expanded", "true");
   search.setAttribute("aria-autocomplete", "list");
@@ -4574,7 +4586,7 @@ function pickModelAndEffort() {
   search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
-  if (!view.session) {
+  {
     // The other saved connections' models, one request per connection so a slow one does not hold the others
     // back — the default list's own request included. Only this panel's latest answers are drawn (guarded like
     // prefetchModels is), so an answer arriving after the panel was closed or reopened, or after the context
@@ -4601,8 +4613,10 @@ function pickModelAndEffort() {
       }
       if (!current()) return;
       // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
-      // "current" profile included); only the active one is already the default list above.
-      const others = (overview.items || []).filter((item) => item.id !== overview.active);
+      // "current" profile included); only the one the list above is for is left out: an open conversation's own
+      // connection, else the default.
+      const mine = view.session ? view.state?.connection_id : overview.active;
+      const others = (overview.items || []).filter((item) => item.id !== mine);
       if (!others.length) return;                     // one connection: the panel is exactly as before
       groupOrder = others;
       others.forEach((connection) => {

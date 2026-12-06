@@ -14,7 +14,8 @@ time:
 
 The call trace (every request as sent, every outcome, every context edit: calltrace.py) is kept outside this tree, in
 calltrace.trace_dir(root), where the model does not look for the context it removed.
-  .state/           meta.json (counters, hashes), transcript.last_good.json, last_error.txt
+  .state/           meta.json (counters, hashes), transcript.last_good.json, last_error.txt, reasoning.json (reasoning
+                    taken out of the transcript when the session moved to another API, service or model)
 
 Standard library only, Python 3.9+: the runtime is copied into task containers that only have a system python3.
 """
@@ -922,15 +923,32 @@ class Agent:
             self.prompt += _progress.PROMPT
 
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
-        """Interactive, between turns: move the session to another API (a /model pick of a model that another API
-        serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
-        reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        """Interactive, between turns: move the session to another API or service (a /model pick of a model that
+        another API or another saved connection serves, e.g. Claude after GPT). *settings* are the new connection's
+        settings (a key set to None is cleared). transcript.json is converted to that API's format. Reasoning only
+        verifies where it was written, so the reasoning in the transcript is set aside in .state/reasoning.json, and
+        what the new model wrote there before, when the session was last on it, is put back."""
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
-        items = _providers.convert(self.items, old, provider)
-        if items is None:
+        if _providers.convert([], old, provider) is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
+        target = {**self.cfg, "model": model, "provider": provider, **settings}
+        was, now_at = _providers.reasoning_origin(self.cfg), _providers.reasoning_origin(target)
+        items, restored, kept = self.items, 0, 0
+        if was != now_at:
+            stash = self.reasoning_stash()
+            items, entries = _providers.split_reasoning(items, old)
+            kept = len(entries)
+            if entries:
+                stash[was] = entries
+            else:
+                stash.pop(was, None)
+            items = _providers.convert(items, old, provider) or []
+            items, restored = _providers.restore_reasoning(items, provider, stash.pop(now_at, None) or [])
+            write_json(self.state_dir / "reasoning.json", {"origins": stash})
+        else:
+            items = _providers.convert(items, old, provider) or []
         self.items = items
         self.cfg.update(model=model, provider=provider, **settings)
         if hasattr(self.provider, "close"):
@@ -940,14 +958,33 @@ class Agent:
         self.request_ends = []
         self.edited_pending = False
         if before:
-            self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
-                              f"{self.h / 'transcript.json'} was converted to the "
-                              f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
-                              f"not be carried over.")
+            path = self.h / "transcript.json"
+            if old != provider:
+                note = (f"the person switched the model from {previous} to {model}. {path} was converted to the "
+                        f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; ")
+            elif previous == model:
+                note = f"the person moved this session to another service; the model is still {model}. "
+            else:
+                note = f"the person switched the model from {previous} to {model}, served by another service. "
+            if restored:
+                note += (f"reasoning {model} wrote earlier in this session was put back, and other earlier reasoning "
+                         "could not be carried over.")
+            elif kept or old != provider:
+                note += "earlier reasoning could not be carried over."
+            self.notes.append("[harness] " + note.strip())
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
-                         items_after=len(items))
+                         items_after=len(items), reasoning_set_aside=kept, reasoning_restored=restored)
             self.save_transcript()
             self.save_meta()
+
+    def reasoning_stash(self) -> dict[str, Any]:
+        """The reasoning set aside by earlier switches, by who wrote it (providers.reasoning_origin)."""
+        try:
+            data = read_json(self.state_dir / "reasoning.json", {})
+        except ValueError:
+            data = {}
+        origins = data.get("origins") if isinstance(data, dict) else None
+        return {k: v for k, v in origins.items() if isinstance(v, list)} if isinstance(origins, dict) else {}
 
     def append_note(self, text: str) -> None:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the

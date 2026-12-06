@@ -568,6 +568,18 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     return config
 
 
+def flag_route(cwd: Path, overrides: dict[str, Any], *, interactive: bool) -> tuple[str, dict[str, Any]] | None:
+    """For --provider, --api-base or --api-key-env given to a resumed session: the model and the settings
+    Agent.switch_api takes to move it where a new session with the same flags would be. None without such a flag."""
+    if not any(k in overrides for k in ("provider", "api_base", "api_key_env")):
+        return None
+    probe = new_config(cwd, interactive=interactive, overrides=overrides)
+    route = {k: probe.get(k) for k in CONNECTION_SETTINGS if k not in ("model", "reasoning_effort")}
+    route.update(accounts=probe.get("accounts"), connection_id=probe.get("connection_id"),
+                 model_defaults=probe.get("model_defaults"))
+    return str(probe.get("model") or ""), route
+
+
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -700,6 +712,9 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("images", "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
+    if (d / ".state" / "reasoning.json").exists():  # reasoning set aside by a switch, for a switch back
+        (new / ".state").mkdir(exist_ok=True)
+        shutil.copy2(d / ".state" / "reasoning.json", new / ".state" / "reasoning.json")
     (new / "log").mkdir(exist_ok=True)
     if (d / "log" / "journal.jsonl").exists():
         shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")

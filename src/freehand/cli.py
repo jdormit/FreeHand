@@ -348,7 +348,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
-    """The models of the provider new sessions use (or --provider), with whatever credential a session would."""
+    """The models of the provider new sessions use (or --provider), with whatever credential a session would; without
+    --provider, then those of the other saved connections."""
     from freehand import connections, session
     if getattr(args, "sync", False):
         try:
@@ -373,6 +374,8 @@ def cmd_models(args: argparse.Namespace) -> int:
             return 1
         for model in result["models"]:
             print(model["slug"])
+        if not args.provider:
+            _other_connections_models(settings)
         return 0
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
@@ -404,7 +407,23 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 1
     for m in models:
         print(m["slug"] if m["name"] == m["slug"] else f"{m['slug']}  ({m['name']})")
+    if not args.provider:
+        _other_connections_models(settings)
     return 0
+
+
+def _other_connections_models(settings: dict[str, Any]) -> None:
+    """After the default connection's models, each other saved connection's, under its name: a session can move to
+    any of them with /model."""
+    from freehand import ui
+    mine = {"connection_id": settings.get("active_connection") or "current"}
+    for c, got in ui.other_models(mine, Path.cwd()):
+        if isinstance(got, str):
+            print(f"{c['name']}: {got}", file=sys.stderr)
+            continue
+        print(f"\n{c['name']} (another saved connection):")
+        for name in got:
+            print(name)
 
 
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
@@ -578,11 +597,10 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # a session keeps the API it was started with
-            flags = ", ".join("--" + k.replace("_", "-") for k in bound)
-            print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
+        # --provider, --api-base, --api-key-env move the session there (its transcript converted), for good
+        route = session.flag_route(cwd, overrides, interactive=False)
+        bound = ("provider", "api_base", "api_key_env", *(("model",) if route else ()))
+        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(), route=route,
                                       overrides={k: v for k, v in overrides.items() if k not in bound})
     else:
         trusted = session.trust(cwd) is True
@@ -686,9 +704,16 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         d = session.create(cwd, interactive=True, overrides=overrides)
     app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
     if resumed:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
+        # --provider, --api-base, --api-key-env move the session there (its transcript converted), for good
+        route = session.flag_route(cwd, overrides, interactive=True)
+        bound: tuple[str, ...] = ("provider", "api_base", "api_key_env")
+        if route:
+            try:
+                ui.move_session(app.agent, d, *route)
+                bound += ("model",)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
         for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
             if key not in bound:
                 app.agent.cfg[key] = value

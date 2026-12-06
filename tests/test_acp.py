@@ -284,6 +284,37 @@ def test_models_and_efforts_are_config_options(editor, work):
         srv.close()
 
 
+def test_other_connections_models_are_offered_and_picking_one_moves_the_session(editor, work):
+    srv = model([])
+    try:
+        a = {"provider": "openai-responses", "api_base": srv.url}
+        b = {"provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "auth": "none", "model": "other-m"}
+        settings = session.load_settings()
+        settings.update(active_connection="a", connections={
+            "a": {"name": "Main", "config": a, "models": ["fake-a"]},
+            "b": {"name": "Local", "config": b, "models": ["other-m"]}})
+        session.write_settings(settings)
+        c = editor()
+        sid = c.request("session/new", {"cwd": str(work), "mcpServers": []})["result"]["sessionId"]
+        value = "freehand-connection:b:other-m"
+
+        def offers(m):
+            update = m.get("params", {}).get("update", {})
+            return update.get("sessionUpdate") == "config_option_update" and any(
+                o["value"] == value for opt in update["configOptions"] if opt["id"] == "model" for o in opt["options"])
+        update = c.wait(offers)["params"]["update"]
+        names = {o["value"]: o["name"] for opt in update["configOptions"] if opt["id"] == "model"
+                 for o in opt["options"]}
+        assert names[value] == "other-m (Local)" and "fake-a" in names
+        got = c.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": value})
+        assert {o["id"]: o for o in got["result"]["configOptions"]}["model"]["currentValue"] == "other-m"
+        cfg = json.loads((session.sessions_dir() / sid / "config.json").read_text())
+        assert (cfg["connection_id"], cfg["provider"], cfg["api_base"]) == ("b", "openai-chat", "http://127.0.0.1:9/v1")
+        assert session.load_settings()["active_connection"] == "a"
+    finally:
+        srv.close()
+
+
 def test_skills_and_commands_are_offered_and_a_slash_command_is_expanded(editor, work):
     skill = work / ".freehand" / "skills" / "tidy"
     skill.mkdir(parents=True)

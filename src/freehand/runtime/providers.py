@@ -1766,6 +1766,148 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
                  CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
+
+# ---- reasoning set aside while a session is on another API or service, and put back when it returns ----------- #
+# Reasoning only verifies at the service and for the model that wrote it, so a switch takes it out of the transcript.
+# It is kept beside the transcript, each piece with the key of the call or text it came before ("anchor"), because
+# IDs do not survive a round trip through another format (Anthropic rewrites tool IDs it would reject).
+CHAT_REASONING = ("reasoning_content", "reasoning", "reasoning_details")
+
+
+def _call_key(name: Any, args: Any) -> list[Any]:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            return ["call", str(name or ""), args]
+    return ["call", str(name or ""), json.dumps(args, sort_keys=True)]
+
+
+def _block_key(b: Any) -> list[Any] | None:
+    """The anchor of an Anthropic content block."""
+    if not isinstance(b, dict):
+        return None
+    if b.get("type") == "tool_use":
+        return _call_key(b.get("name"), b.get("input") or {})
+    if b.get("type") == "text" and b.get("text"):
+        return ["text", str(b["text"]).strip()]
+    return None
+
+
+def _item_key(it: dict[str, Any]) -> list[Any] | None:
+    """The anchor of a Responses item."""
+    if it.get("type") == "function_call":
+        return _call_key(it.get("name"), it.get("arguments"))
+    if it.get("type") == "message" and it.get("role") == "assistant":
+        text = _plain(it.get("content")).strip()
+        return ["text", text] if text else None
+    return None
+
+
+def _chat_key(m: dict[str, Any]) -> list[Any]:
+    calls = [_call_key((tc.get("function") or {}).get("name"), (tc.get("function") or {}).get("arguments"))
+             for tc in m.get("tool_calls") or [] if isinstance(tc, dict)]
+    return ["chat", _plain(m.get("content")).strip(), calls]
+
+
+def split_reasoning(items: list[dict[str, Any]], fmt: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """*items* (in the format of *fmt*) without their reasoning, and the reasoning as {"anchor", "data"} entries in
+    transcript order. Reasoning that precedes nothing it could be anchored to is dropped. *items* is not changed."""
+    out: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    if fmt == RESPONSES:
+        pending: list[dict[str, Any]] = []
+        for it in items:
+            if it.get("type") == "reasoning":
+                pending.append(it)
+                continue
+            key = _item_key(it) if pending else None
+            if key is not None:
+                entries.append({"anchor": key, "data": pending})
+            pending = []
+            out.append(it)
+    elif fmt == ANTHROPIC:
+        for it in items:
+            content = it.get("content")
+            if it.get("role") != "assistant" or not isinstance(content, list):
+                out.append(it)
+                continue
+            blocks: list[Any] = []
+            pending = []
+            for b in content:
+                if isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"):
+                    pending.append(b)
+                    continue
+                key = _block_key(b) if pending else None
+                if key is not None:
+                    entries.append({"anchor": key, "data": pending})
+                pending = []
+                blocks.append(b)
+            out.append({**it, "content": blocks})
+    elif fmt in (CHAT, COPILOT):
+        for it in items:
+            data = {k: it[k] for k in CHAT_REASONING if k in it} if it.get("role") == "assistant" else {}
+            if data:
+                entries.append({"anchor": _chat_key(it), "data": data})
+                it = {k: v for k, v in it.items() if k not in CHAT_REASONING}
+            out.append(it)
+    else:
+        return list(items), []
+    return out, entries
+
+
+def restore_reasoning(items: list[dict[str, Any]], fmt: str,
+                      entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """*items* with each entry of split_reasoning put back before the first unused anchor with its key, searching
+    forward from the last one placed: a turn that is no longer there (edited, compacted) loses its reasoning, and a
+    repeated call (the same command twice) gets the reasoning in order. Returns the items and how many were placed."""
+    if fmt == RESPONSES:
+        slots = [(i, _item_key(it)) for i, it in enumerate(items)]
+    elif fmt == ANTHROPIC:
+        slots = [((i, j), _block_key(b)) for i, it in enumerate(items)
+                 if it.get("role") == "assistant" and isinstance(it.get("content"), list)
+                 for j, b in enumerate(it["content"])]
+    elif fmt in (CHAT, COPILOT):
+        slots = [(i, _chat_key(it)) for i, it in enumerate(items) if it.get("role") == "assistant"]
+    else:
+        return items, 0
+    placed: dict[Any, Any] = {}
+    at = 0
+    for entry in entries:
+        anchor = entry.get("anchor") if isinstance(entry, dict) else None
+        for k in range(at, len(slots)):
+            if slots[k][1] is not None and slots[k][1] == anchor:
+                placed[slots[k][0]] = entry["data"]
+                at = k + 1
+                break
+    if not placed:
+        return items, 0
+    out: list[dict[str, Any]] = []
+    for i, it in enumerate(items):
+        if fmt == RESPONSES:
+            out += [dict(r) for r in placed.get(i) or []]
+            out.append(it)
+        elif fmt == ANTHROPIC:
+            if not any((i, j) in placed for j in range(len(it.get("content") or []))):
+                out.append(it)
+                continue
+            blocks: list[Any] = []
+            for j, b in enumerate(it["content"]):
+                blocks += [dict(r) for r in placed.get((i, j)) or []]
+                blocks.append(b)
+            out.append({**it, "content": blocks})
+        else:
+            out.append({**it, **placed[i]} if i in placed else it)
+    return out, len(placed)
+
+
+def reasoning_origin(cfg: dict[str, Any]) -> str:
+    """Who wrote the reasoning in a session with *cfg*: the API, the service and account it was reached at, and the
+    model."""
+    return json.dumps([str(cfg.get("provider") or RESPONSES), str(cfg.get("api_base") or "").rstrip("/"),
+                       str(cfg.get("auth") or "auto"), str(cfg.get("api_key_env") or ""), str(cfg.get("model") or "")])
+
+
 def get(name: str | None) -> Any:
     try:
         return PROVIDERS[name or RESPONSES]()
