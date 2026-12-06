@@ -34,6 +34,7 @@ LIST_PAGE = 100
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 AUTH_REQUIRED, NOT_FOUND = -32000, -32002
 # How a Freehand turn ended, as an ACP stop reason; any other status is an error of the prompt request.
+TRUST = "trust"
 STOP_REASONS = {"replied": "end_turn", "done": "end_turn", "interrupted": "cancelled",
                 "stopped_refusal": "refusal", "stopped_max_turns": "max_turn_requests"}
 
@@ -132,6 +133,10 @@ class Session:
         self.tool: dict[str, Any] | None = None       # the bash command running: its id, command and output so far
         self.ended: dict[str, Any] | None = None      # the last turn_end of this prompt
         self.models: list[str] = []
+        self.prompted = False                         # a prompt was sent: the first message's context is settled
+        # Prompts take turns in the order they came: a ticket each, served in order; a cancel drops those waiting.
+        self.turns = threading.Condition()
+        self.issued = self.served = self.dropped = 0
         controller.listeners.append(self.on_event)
 
     def update(self, update: dict[str, Any]) -> None:
@@ -241,7 +246,26 @@ class Session:
             options.append({"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
                             "type": "select", "currentValue": effort,
                             "options": [{"value": e, "name": ui.effort_label(e, efforts)} for e in efforts]})
+        if self.c.fresh and not self.prompted:     # it decides what the first message carries: offered until then
+            options.append({"id": TRUST, "name": "Trust this folder",
+                            "description": "Whether its AGENTS.md and project skills are given to the model",
+                            "type": "select", "currentValue": "trusted" if self.trusted() else "untrusted",
+                            "options": [{"value": "trusted", "name": "Trusted",
+                                         "description": "its AGENTS.md and project skills are loaded"},
+                                        {"value": "untrusted", "name": "Not trusted",
+                                         "description": "its AGENTS.md and project skills are left out"}]})
         return options
+
+    def set_trust(self, value: str) -> None:
+        """Answered here as the terminal asks it: recorded for the folder, and used by this session."""
+        trusted = value == "trusted"
+        session.set_trust(self.c.cwd, trusted)
+        cfg = json.loads((self.c.dir / "config.json").read_text(encoding="utf-8"))
+        cfg["project_instructions"] = trusted
+        session._atomic_write_json(self.c.dir / "config.json", cfg)
+        self.c.agent.cfg["project_instructions"] = trusted
+        # the project's own commands and skills come and go with it
+        self.update({"sessionUpdate": "available_commands_update", "availableCommands": self.commands()})
 
     def find_models(self) -> None:
         """The models this connection offers: its saved list, or the service's (asked in the background, since that
@@ -270,8 +294,30 @@ class Session:
             self.update({"sessionUpdate": "available_commands_update", "availableCommands": found})
         self.find_models()
 
-    def close(self) -> None:
+    def take_turn(self) -> bool:
+        """Wait for the prompts before this one; False when a cancel dropped it meanwhile."""
+        with self.turns:
+            self.issued += 1
+            ticket = self.issued
+            self.turns.wait_for(lambda: self.served == ticket - 1)
+            if ticket <= self.dropped:
+                self.served = ticket
+                self.turns.notify_all()
+                return False
+            return True
+
+    def end_turn(self) -> None:
+        with self.turns:
+            self.served += 1
+            self.turns.notify_all()
+
+    def cancel(self) -> None:
+        with self.turns:
+            self.dropped = self.issued                 # the running prompt and every one waiting
         self.c.interrupt()
+
+    def close(self) -> None:
+        self.cancel()
         if self.c.worker is not None:
             self.c.worker.join(30)
         if self.on_event in self.c.listeners:
@@ -279,8 +325,19 @@ class Session:
         self.c.closed = True
 
 
+class After:
+    """A method's result, and what to send once the answer carrying it has gone out."""
+
+    def __init__(self, result: Any, then: Callable[[], None]) -> None:
+        self.result, self.then = result, then
+
+
 class Agent:
     """The ACP connection: reads requests from *inp*, writes answers and notifications to *out*."""
+
+    # Methods that wait on something (a turn, the person's answer to a question): run beside the reading, so a
+    # cancel or the answer itself still gets through.
+    THREADED = ("session/new", "session/prompt")
 
     def __init__(self, inp: IO[bytes], out: IO[bytes]) -> None:
         self.inp, self.out = inp, out
@@ -288,8 +345,11 @@ class Agent:
         self.sessions: dict[str, Session] = {}
         self.sessions_lock = threading.Lock()
         self.initialized = False
+        self.forms = False                          # the editor can show a form (elicitation)
         self.threads: list[threading.Thread] = []
-        self.then: Callable[[], None] | None = None   # what a method sends once its answer has gone out
+        self.asked: dict[str, list[Any]] = {}       # requests of this agent waiting for the editor's answer
+        self.asked_lock = threading.Lock()
+        self.closing = False
 
     # ---- the wire ----------------------------------------------------------------------------------------------- #
     def write(self, message: dict[str, Any]) -> None:
@@ -301,20 +361,37 @@ class Agent:
     def notify(self, method: str, params: dict[str, Any]) -> None:
         self.write({"method": method, "params": params})
 
+    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """Ask the editor something and wait for its answer: the result, or None when it answered with an error or
+        went away."""
+        rid = "freehand-" + uuid.uuid4().hex
+        box: list[Any] = [threading.Event(), None]
+        with self.asked_lock:
+            if self.closing:
+                return None
+            self.asked[rid] = box
+        self.write({"id": rid, "method": method, "params": params})
+        box[0].wait()
+        answer = box[1]
+        return answer.get("result") if isinstance(answer, dict) and isinstance(answer.get("result"), dict) else None
+
     def answer(self, rid: Any, run: Callable[[], Any]) -> None:
+        then = None
         try:
             result = run()
         except RpcError as exc:
             self.write({"id": rid, "error": {"code": exc.code, "message": str(exc),
                                              **({"data": exc.data} if exc.data is not None else {})}})
+            return
         except Exception as exc:  # noqa: BLE001  (a bug here must not end the editor's connection)
             print(f"freehand acp: {exc!r}", file=sys.stderr)
             self.write({"id": rid, "error": {"code": INTERNAL_ERROR, "message": str(exc) or repr(exc)}})
-        else:
-            self.write({"id": rid, "result": result})
-            then, self.then = self.then, None
-            if then is not None:
-                then()
+            return
+        if isinstance(result, After):
+            result, then = result.result, result.then
+        self.write({"id": rid, "result": result})
+        if then is not None:
+            then()
 
     def serve(self) -> int:
         for raw in self.inp:
@@ -328,7 +405,11 @@ class Agent:
                 self.write({"id": None, "error": {"code": PARSE_ERROR, "message": f"not JSON: {exc}"}})
                 continue
             self.dispatch(message)
-        for s in list(self.sessions.values()):              # the editor went away: stop what still runs
+        with self.asked_lock:                               # the editor went away: nobody answers any more
+            self.closing = True
+            for box in self.asked.values():
+                box[0].set()
+        for s in list(self.sessions.values()):              # and stop what still runs
             s.close()
         for t in self.threads:
             t.join(30)
@@ -337,13 +418,18 @@ class Agent:
     def dispatch(self, message: dict[str, Any]) -> None:
         method, rid = message.get("method"), message.get("id")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
-        if not isinstance(method, str):
-            return                                         # an answer to a request: this agent sends none
+        if not isinstance(method, str):                     # the editor's answer to a request of this agent
+            with self.asked_lock:
+                box = self.asked.pop(str(rid), None)
+            if box is not None:
+                box[1] = message
+                box[0].set()
+            return
         if rid is None:                                    # a notification: no answer, whatever happens
             if method == "session/cancel":
                 s = self.sessions.get(str(params.get("sessionId")))
                 if s is not None:
-                    s.c.interrupt()
+                    s.cancel()
             return
         if not self.initialized and method != "initialize":
             self.write({"id": rid, "error": {"code": INVALID_REQUEST, "message": "initialize first"}})
@@ -351,28 +437,34 @@ class Agent:
         handler = {"initialize": self.initialize, "session/new": self.new_session, "session/load": self.load_session,
                    "session/resume": self.resume_session, "session/list": self.list_sessions,
                    "session/close": self.close_session, "session/prompt": self.prompt,
-                   "session/set_config_option": self.set_config_option}.get(method)
+                   "session/set_config_option": self.set_config_option, "_session/steering": self.steer}.get(method)
         if handler is None:
             self.write({"id": rid, "error": {"code": METHOD_NOT_FOUND, "message": f"no method {method}"}})
             return
-        if method == "session/prompt":                     # runs until the turn ends: cancel must still get through
-            t = threading.Thread(target=self.answer, args=(rid, lambda: handler(params)), name="freehand-acp-prompt",
-                                 daemon=True)
+        if method in self.THREADED:
+            t = threading.Thread(target=self.answer, args=(rid, lambda: handler(params, rid)),
+                                 name="freehand-acp-" + method.split("/")[-1], daemon=True)
             self.threads = [x for x in self.threads if x.is_alive()] + [t]
             t.start()
         else:
-            self.answer(rid, lambda: handler(params))
+            self.answer(rid, lambda: handler(params, rid))
 
     # ---- methods ------------------------------------------------------------------------------------------------ #
-    def initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+    def initialize(self, params: dict[str, Any], rid: Any) -> dict[str, Any]:
         self.initialized = True
+        caps = params.get("clientCapabilities") if isinstance(params.get("clientCapabilities"), dict) else {}
+        asks = caps.get("elicitation")
+        # A form mode named at all counts: Emacs' acp.el names it with an empty value.
+        self.forms = isinstance(asks, dict) and "form" in asks
         return {"protocolVersion": PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession": True,
                                       "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
                                       "mcpCapabilities": {"http": True, "sse": False},
                                       "sessionCapabilities": {"list": {}, "close": {}, "resume": {}}},
                 "agentInfo": {"name": "freehand", "title": "Freehand", "version": __version__},
-                "authMethods": []}
+                "authMethods": [],
+                # not ACP itself: a prompt sent into the running turn (agent-shell's `_session/steering`)
+                "_meta": {"steering": {"supported": True}}}
 
     def session(self, params: dict[str, Any]) -> Session:
         s = self.sessions.get(str(params.get("sessionId")))
@@ -407,15 +499,34 @@ class Agent:
             old.close()
         return s
 
-    def new_session(self, params: dict[str, Any]) -> dict[str, Any]:
+    def ask_trust(self, cwd: Path, rid: Any) -> None:
+        """A folder nobody has decided about, in an editor that shows forms: asked as the terminal asks it. Not
+        answered (declined, or no form after all), it stays undecided and the session's setting can still say."""
+        result = self.request("elicitation/create", {
+            "mode": "form", "requestId": rid,
+            "message": f"Do you trust the files in this folder?\n{session.project_key(cwd)}\n\nEither way, commands "
+                       "run with your permissions: Freehand has no sandbox. Use a container for code you do not trust.",
+            "requestedSchema": {"type": "object", "required": [TRUST], "properties": {TRUST: {
+                "type": "string", "title": "Trust this folder",
+                "oneOf": [{"const": "trusted", "title": "Yes, I trust this folder",
+                           "description": "its AGENTS.md and project skills are loaded"},
+                          {"const": "untrusted", "title": "No",
+                           "description": "its AGENTS.md and project skills are left out"}]}}}})
+        content = result.get("content") if result and result.get("action") == "accept" else None
+        choice = content.get(TRUST) if isinstance(content, dict) else None
+        if choice in ("trusted", "untrusted"):
+            session.set_trust(cwd, choice == "trusted")
+
+    def new_session(self, params: dict[str, Any], rid: Any) -> After:
         cwd = self.folder(params)
         mcp_specs(params.get("mcpServers", []))                # refused before a session is made for them
-        # A folder the person has not said they trust keeps its AGENTS.md and skills out, as everywhere else;
-        # `freehand` in a terminal there asks once.
+        if self.forms and session.trust(cwd) is None:
+            self.ask_trust(cwd, rid)
+        # A folder the person has not said they trust keeps its AGENTS.md and skills out, as everywhere else; the
+        # session's "trust" setting answers it before the first message.
         d = session.create(cwd, interactive=True)
         s = self.open(d, params)
-        self.then = s.announce                                 # after the answer, which names the session
-        return {"sessionId": s.id, "configOptions": s.config_options()}
+        return After({"sessionId": s.id, "configOptions": s.config_options()}, s.announce)
 
     def stored(self, params: dict[str, Any]) -> Path:
         sid = str(params.get("sessionId") or "")
@@ -424,21 +535,19 @@ class Agent:
             raise RpcError(NOT_FOUND, "no such session", {"sessionId": sid})
         return d
 
-    def load_session(self, params: dict[str, Any]) -> dict[str, Any]:
+    def load_session(self, params: dict[str, Any], rid: Any) -> After:
         self.folder(params)
         s = self.open(self.stored(params), params)
         with s.lock:
             s.replay()                                         # all of it before the answer, as ACP has it
-        self.then = s.announce
-        return {"configOptions": s.config_options()}
+        return After({"configOptions": s.config_options()}, s.announce)
 
-    def resume_session(self, params: dict[str, Any]) -> dict[str, Any]:
+    def resume_session(self, params: dict[str, Any], rid: Any) -> After:
         self.folder(params)
         s = self.open(self.stored(params), params)
-        self.then = s.announce
-        return {"configOptions": s.config_options()}
+        return After({"configOptions": s.config_options()}, s.announce)
 
-    def list_sessions(self, params: dict[str, Any]) -> dict[str, Any]:
+    def list_sessions(self, params: dict[str, Any], rid: Any) -> dict[str, Any]:
         cwd = params.get("cwd")
         found = [x for x in session.all_sessions() if not cwd or x.get("cwd") == cwd]
         try:
@@ -456,14 +565,14 @@ class Agent:
             out["nextCursor"] = str(start + LIST_PAGE)
         return out
 
-    def close_session(self, params: dict[str, Any]) -> dict[str, Any]:
+    def close_session(self, params: dict[str, Any], rid: Any) -> dict[str, Any]:
         with self.sessions_lock:
             s = self.sessions.pop(str(params.get("sessionId")), None)
         if s is not None:
             s.close()
         return {}
 
-    def set_config_option(self, params: dict[str, Any]) -> dict[str, Any]:
+    def set_config_option(self, params: dict[str, Any], rid: Any) -> dict[str, Any]:
         s = self.session(params)
         key, value = params.get("configId"), params.get("value")
         option = next((o for o in s.config_options() if o["id"] == key), None)
@@ -471,6 +580,9 @@ class Agent:
             raise RpcError(INVALID_PARAMS, f"no option {key!r}")
         if value not in [o["value"] for o in option["options"]]:
             raise RpcError(INVALID_PARAMS, f"{value!r} is not one of the choices for {key}")
+        if key == TRUST:
+            s.set_trust(str(value))
+            return {"configOptions": s.config_options()}
         try:
             s.c.configure(str(key), value)                     # while a turn runs: set once it is over
         except ControlError as exc:
@@ -482,26 +594,70 @@ class Agent:
                 s.c.configure("reasoning_effort", session.fit_effort(effort, efforts))
         return {"configOptions": s.config_options()}
 
-    def prompt(self, params: dict[str, Any]) -> dict[str, Any]:
-        s = self.session(params)
+    @staticmethod
+    def message(s: Session, params: dict[str, Any]) -> tuple[str, list[tuple[str, bytes]]]:
         text, images = prompt_input(params.get("prompt"))
         if text.lstrip().startswith("/"):                      # `/review this`: the text the command stands for
             text = usercommands.expand(s.c.cwd, text, s.trusted()) or text
-        with s.c.lock:
-            if s.c.busy:
-                raise RpcError(INVALID_REQUEST, "the model is still working on the previous prompt")
+        return text, images
+
+    def prompt(self, params: dict[str, Any], rid: Any) -> dict[str, Any]:
+        s = self.session(params)
+        text, images = self.message(s, params)
+        # One after another: a prompt sent while the model works waits for that turn, as the next version of ACP
+        # has it (never refused); a cancel drops the ones waiting.
+        if not s.take_turn():
+            return {"stopReason": "cancelled"}
+        try:
+            return self.run_turn(s, text, images)
+        finally:
+            s.end_turn()
+
+    def run_turn(self, s: Session, text: str, images: list[tuple[str, bytes]]) -> dict[str, Any]:
+        with s.lock:
             s.ended = None
+            first = not s.prompted
+            s.prompted = True
         try:
             s.c.send(text, images)
         except ControlError as exc:
             raise RpcError(INTERNAL_ERROR, str(exc)) from None
-        if s.c.worker is not None:
-            s.c.worker.join()
-        ended = s.ended or {"status": "error", "summary": "the turn ended without a result"}
+        if first:                                              # the folder's trust is settled with the first message
+            s.update({"sessionUpdate": "config_option_update", "configOptions": s.config_options()})
+        while True:
+            if s.c.worker is not None:
+                s.c.worker.join()
+            ended = s.ended or {"status": "error", "summary": "the turn ended without a result"}
+            # a steer that came as the turn ended, too late for it: its own turn, still within this prompt
+            with s.c.lock:
+                late = [] if ended.get("status") not in ("replied", "done") else s.c.agent.take_pending(limit=1)
+                if late:
+                    s.ended = None
+                    s.c.send(late[0][0], [("image", base64.b64decode(p["image_url"].split(",", 1)[1]))
+                                          for p in late[0][1]])
+            if not late:
+                break
         reason = STOP_REASONS.get(str(ended.get("status")))
         if reason is None:
             raise RpcError(INTERNAL_ERROR, str(ended.get("summary") or ended.get("status")))
         return {"stopReason": reason}
+
+    def steer(self, params: dict[str, Any], rid: Any) -> dict[str, Any]:
+        """agent-shell's `_session/steering`: the prompt goes into the running turn, read at the model's next step,
+        as a message typed during a turn is in the terminal. With no turn running it is left to the editor to send
+        as a prompt when the editor asked for that (`idleBehavior`), and refused otherwise."""
+        s = self.session(params)
+        text, images = self.message(s, params)
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        steering = meta.get("steering") if isinstance(meta.get("steering"), dict) else {}
+        with s.c.lock:
+            if s.c.busy and not s.c.stopping:
+                try:
+                    s.c.send(text, images, mode="steer")
+                except ControlError:
+                    return {"outcome": "failed"}
+                return {"outcome": "injected"}
+        return {"outcome": "promptRequired" if steering.get("idleBehavior") == "promptRequired" else "failed"}
 
 
 def main() -> int:

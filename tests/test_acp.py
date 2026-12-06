@@ -94,10 +94,10 @@ def work(tmp_path):
 def editor(tmp_path, work):
     clients: list[Client] = []
 
-    def start() -> Client:
+    def start(capabilities: dict | None = None) -> Client:
         c = Client(work, tmp_path / f"acp-stderr-{len(clients)}.txt")
         clients.append(c)
-        assert c.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]
+        assert c.request("initialize", {"protocolVersion": 1, "clientCapabilities": capabilities or {}})["result"]
         return c
     yield start
     for c in clients:
@@ -130,6 +130,7 @@ def test_initialize_says_what_this_agent_does_and_nothing_runs_before_it(tmp_pat
         assert caps["mcpCapabilities"] == {"http": True, "sse": False}
         assert set(caps["sessionCapabilities"]) == {"list", "close", "resume"}
         assert result["agentInfo"]["name"] == "freehand" and result["authMethods"] == []
+        assert result["_meta"] == {"steering": {"supported": True}}       # where agent-shell looks for it
         assert c.request("session/set_mode", {"sessionId": "x", "modeId": "plan"})["error"]["code"] == -32601
         assert c.request("session/prompt", {"sessionId": "nope", "prompt": []})["error"]["code"] == -32002
         c.send({"id": 99, "method": "session/new", "params": {"cwd": "relative/path", "mcpServers": []}})
@@ -338,7 +339,7 @@ def test_nothing_but_protocol_reaches_standard_output(tmp_path, work, monkeypatc
     code = ("import sys, os; from freehand import acp; sys.stdin = open(os.devnull)\n"
             "import threading\n"
             "def stray():\n    print('stray print'); os.system('echo stray child')\n"
-            "acp.Agent.initialize = (lambda f: lambda self, p: (stray(), f(self, p))[1])(acp.Agent.initialize)\n"
+            "acp.Agent.initialize = (lambda f: lambda self, *a: (stray(), f(self, *a))[1])(acp.Agent.initialize)\n"
             "sys.stdin = sys.__stdin__; sys.exit(acp.main())")
     with open(out, "wb") as o, open(err, "wb") as e:
         p = subprocess.run([sys.executable, "-c", code], input=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n',
@@ -363,3 +364,172 @@ def test_prompt_content_and_mcp_shapes():
                      "local": {"command": "/bin/srv", "args": ["--stdio"]}}
     with pytest.raises(acp.RpcError):
         acp.mcp_specs([{"name": "old", "type": "sse", "url": "https://x/sse", "headers": []}])
+
+
+# ---- trust, steering, prompts that overlap --------------------------------------------------------------------- #
+FORMS = {"elicitation": {"form": {}}}
+
+
+def project(work: Path) -> None:
+    (work / "AGENTS.md").write_text("Project rule: say banana.\n")
+    skill = work / ".freehand" / "skills" / "tidy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: tidy\ndescription: Tidy the code\n---\nDo it.\n")
+
+
+def options_of(answer: dict) -> dict:
+    return {o["id"]: o for o in answer["result"]["configOptions"]}
+
+
+def is_update(kind: str):
+    return lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == kind
+
+
+@pytest.mark.parametrize("form", [{}, None])            # acp.el names the mode with an empty value
+def test_a_new_folder_is_asked_about_in_a_form_and_the_answer_is_kept(editor, work, form):
+    project(work)
+    srv = model([[say("ok")]])
+    try:
+        c = editor({"elicitation": {"form": form}})
+        rid = c.start("session/new", {"cwd": str(work), "mcpServers": []})
+        asked = c.wait(lambda m: m.get("method") == "elicitation/create")
+        p = asked["params"]
+        assert p["mode"] == "form" and p["requestId"] == rid and str(work) in p["message"]
+        schema = p["requestedSchema"]
+        assert schema["required"] == ["trust"]
+        assert [o["const"] for o in schema["properties"]["trust"]["oneOf"]] == ["trusted", "untrusted"]
+        c.send({"id": asked["id"], "result": {"action": "accept", "content": {"trust": "trusted"}}})
+        made = c.answer(rid)
+        assert options_of(made)["trust"]["currentValue"] == "trusted"
+        assert session.trust(work) is True                        # recorded as the terminal records it
+        sid = made["result"]["sessionId"]
+        mark = len(c.seen)
+        c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+        # with the first message the question is settled: the setting goes
+        gone = [u for u in c.updates(mark) if u["sessionUpdate"] == "config_option_update"]
+        assert gone and "trust" not in {o["id"] for o in gone[0]["configOptions"]}
+    finally:
+        srv.close()
+    first = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert "Project rule: say banana." in first and "tidy" in first
+    # a folder already decided is not asked about again
+    c2 = editor(FORMS)
+    assert "result" in c2.request("session/new", {"cwd": str(work), "mcpServers": []})
+    assert not [m for m in c2.seen if m.get("method") == "elicitation/create"]
+
+
+def test_a_declined_form_leaves_the_folder_undecided_and_the_setting_can_answer(editor, work):
+    project(work)
+    srv = model([[say("ok")]])
+    try:
+        c = editor(FORMS)
+        rid = c.start("session/new", {"cwd": str(work), "mcpServers": []})
+        asked = c.wait(lambda m: m.get("method") == "elicitation/create")
+        c.send({"id": asked["id"], "result": {"action": "decline"}})
+        made = c.answer(rid)
+        assert session.trust(work) is None
+        assert options_of(made)["trust"]["currentValue"] == "untrusted"
+        sid = made["result"]["sessionId"]
+        offered = c.wait(is_update("available_commands_update"))["params"]["update"]["availableCommands"]
+        assert "tidy" not in {cmd["name"] for cmd in offered}            # the project's skills are left out
+        got = c.request("session/set_config_option", {"sessionId": sid, "configId": "trust", "value": "trusted"})
+        assert options_of(got)["trust"]["currentValue"] == "trusted" and session.trust(work) is True
+        offered = c.updates()[-1]
+        assert offered["sessionUpdate"] == "available_commands_update"
+        assert "tidy" in {cmd["name"] for cmd in offered["availableCommands"]}
+        c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+        late = c.request("session/set_config_option", {"sessionId": sid, "configId": "trust", "value": "untrusted"})
+        assert late["error"]["code"] == -32602                       # the first message has gone: nothing to set
+    finally:
+        srv.close()
+    assert "Project rule: say banana." in srv.requests[0]["input"][0]["content"][0]["text"]
+
+
+def test_without_forms_nothing_is_asked_and_the_setting_is_there(editor, work):
+    project(work)
+    srv = model([[say("ok")]])
+    try:
+        c = editor()
+        made = c.request("session/new", {"cwd": str(work), "mcpServers": []})
+        assert not [m for m in c.seen if m.get("method") == "elicitation/create"]
+        trust = options_of(made)["trust"]
+        assert trust["currentValue"] == "untrusted" and trust["type"] == "select" and "category" not in trust
+        sid = made["result"]["sessionId"]
+        c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+    finally:
+        srv.close()
+    assert session.trust(work) is None
+    assert "Project rule" not in srv.requests[0]["input"][0]["content"][0]["text"]
+
+
+def test_an_editor_that_goes_away_mid_question_does_not_hang_the_agent(tmp_path, work):
+    srv = model([])
+    try:
+        c = Client(work, tmp_path / "stderr.txt")
+        c.request("initialize", {"protocolVersion": 1, "clientCapabilities": FORMS})
+        c.start("session/new", {"cwd": str(work), "mcpServers": []})
+        c.wait(lambda m: m.get("method") == "elicitation/create")
+        c.p.stdin.close()
+        assert c.p.wait(30) == 0
+    finally:
+        srv.close()
+        c.err.close()
+    assert session.trust(work) is None
+
+
+def test_a_steer_reaches_the_model_at_its_next_step_within_the_running_turn(editor, work):
+    srv = model([[call("bash", 1, command="sleep 2", description="Wait a little")], [say("Changed course.")]])
+    try:
+        c = editor()
+        sid = c.request("session/new", {"cwd": str(work), "mcpServers": []})["result"]["sessionId"]
+        rid = c.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "start"}]})
+        c.wait(is_update("tool_call"))
+        steer = {"sessionId": sid, "prompt": [{"type": "text", "text": "use tabs instead"}],
+                 "_meta": {"steering": {"idleBehavior": "promptRequired"}}}
+        assert c.request("_session/steering", steer)["result"] == {"outcome": "injected"}
+        assert c.answer(rid)["result"] == {"stopReason": "end_turn"}
+        # no turn running: left to the editor to send as a prompt, as it asked; refused when it did not ask
+        assert c.request("_session/steering", steer)["result"] == {"outcome": "promptRequired"}
+        bare = {"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]}
+        assert c.request("_session/steering", bare)["result"] == {"outcome": "failed"}
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2
+    assert "use tabs instead" in json.dumps(srv.requests[1]["input"][-1])
+    # the editor shows the steer itself: it is not sent back as a user message
+    assert not [u for u in c.updates() if u["sessionUpdate"] == "user_message_chunk"]
+
+
+def test_a_prompt_sent_while_the_model_works_waits_its_turn(editor, work):
+    srv = model([[call("bash", 1, command="sleep 1", description="Wait")], [say("First done.")],
+                 [say("Second done.")]])
+    try:
+        c = editor()
+        sid = c.request("session/new", {"cwd": str(work), "mcpServers": []})["result"]["sessionId"]
+        first = c.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
+        c.wait(is_update("tool_call"))
+        second = c.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]})
+        a, b = c.answer(first), c.answer(second)
+    finally:
+        srv.close()
+    assert a["result"] == b["result"] == {"stopReason": "end_turn"}
+    assert c.seen.index(a) < c.seen.index(b)
+    assert "two" not in json.dumps(srv.requests[1]["input"])                  # not mixed into the first turn
+    assert srv.requests[2]["input"][-1]["content"][0]["text"] == "two"
+
+
+def test_a_cancel_also_drops_the_prompts_waiting(editor, work):
+    srv = model([[call("bash", 1, command="sleep 30", description="Wait")], [say("never")]])
+    try:
+        c = editor()
+        sid = c.request("session/new", {"cwd": str(work), "mcpServers": []})["result"]["sessionId"]
+        first = c.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
+        c.wait(is_update("tool_call"))
+        second = c.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]})
+        time.sleep(0.3)                                                   # it is waiting
+        c.send({"method": "session/cancel", "params": {"sessionId": sid}})
+        a, b = c.answer(first), c.answer(second)
+    finally:
+        srv.close()
+    assert a["result"] == b["result"] == {"stopReason": "cancelled"}
+    assert len(srv.requests) == 1

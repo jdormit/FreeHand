@@ -177,8 +177,26 @@ this client asks a server for; a server's own requests (sampling, roots, elicita
 ## In an editor (Agent Client Protocol)
 
 `freehand acp` makes Freehand an [Agent Client Protocol](https://agentclientprotocol.com) agent: an editor that
-speaks ACP starts it and talks to it over standard input and output. In Zed, add it under `agent_servers` in
-`settings.json`, then start a thread with it from the Agent Panel:
+speaks ACP starts it and talks to it over standard input and output. In Emacs, with
+[agent-shell](https://github.com/xenodium/agent-shell), define it as agent-shell defines its own agents:
+
+```elisp
+(defun my-freehand-agent-config ()
+  (agent-shell-make-agent-config
+   :identifier 'freehand
+   :mode-line-name "Freehand"
+   :buffer-name "Freehand"
+   :shell-prompt "Freehand> "
+   :shell-prompt-regexp "Freehand> "
+   :welcome-function #'agent-shell-welcome-message
+   :client-maker (lambda (buffer)
+                   (agent-shell--make-acp-client :command "freehand" :command-params '("acp")
+                                                 :context-buffer buffer))))
+
+(add-to-list 'agent-shell-agent-configs #'my-freehand-agent-config)
+```
+
+In Zed, add it under `agent_servers` in `settings.json`, then start a thread with it from the Agent Panel:
 
 ```json
 {"agent_servers": {"Freehand": {"type": "custom", "command": "freehand", "args": ["acp"], "env": {}}}}
@@ -193,16 +211,29 @@ same prompt, one bash tool, the same context in the first message. In the editor
   is done;
 - your commands and skills are offered after `/`;
 - files you attach are named by path, or included with their text; images are sent as images;
-- stopping the thread stops the running command, as Esc does in the terminal.
+- stopping the thread stops the running command, as Esc does in the terminal;
+- a message sent while the model works waits for that turn to end, then runs as its own; stopping the thread drops
+  the ones waiting;
+- a message can also go into the running turn, read at the model's next step, as typing during a turn does in the
+  terminal. This is agent-shell's steering (`C-u` before sending, or set `agent-shell-busy-submit-default-function`
+  to `agent-shell-busy-submit-steer`), an extension other editors may not have.
+
+**Trust.** The first time you start a thread in a folder you have not decided about, an editor that shows forms asks
+the question the terminal asks (in agent-shell, forms are experimental: `(setq
+agent-shell-elicitation--experimental-feature-enabled t)`). Without forms, or if you dismiss it, the folder stays
+undecided and its `AGENTS.md` and skills are left out, and the thread has a "Trust this folder" setting (in
+agent-shell, `C-c C-s` or the header's `(+N)` menu) until its first message: setting it records your answer as the
+terminal does. agent-shell's `:default-config-options` can set it for every new thread, `(lambda () '(("trust" .
+"trusted")))`, which trusts each folder you open a thread in.
 
 The MCP servers the editor passes are kept with that session (`mcp_servers.json` in the session's folder, readable
 only by you) and reached like yours: the model is told their names and runs `freehand mcp` from bash. Servers over
 stdio and HTTP are supported, not the older SSE transport.
 
-There are no permission prompts here either: Freehand never asks the editor before running a command. A folder you
-have not said you trust keeps its `AGENTS.md` and skills out, as everywhere else; run `freehand` there once to
-answer. Without a sign-in or key, the editor's new thread is refused with what to run (`freehand login`). Zed shows
-the messages it exchanges with an agent with `dev: open acp logs`.
+There are no permission prompts here either: Freehand never asks the editor before running a command. Without a
+sign-in or key, starting a thread fails with what to run: `freehand login`, once, in a terminal. To see the messages
+an editor and Freehand exchange: `M-x agent-shell-toggle-logging`, then `M-x agent-shell-view-traffic` in
+agent-shell; `dev: open acp logs` in Zed.
 
 ## In a browser, and the desktop app
 
