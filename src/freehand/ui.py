@@ -185,7 +185,7 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
-    if m.get("auth") == "chatgpt":
+    if session.on_plan(m):
         return f"≈${m['cost_usd']:.2f}" + (" at API prices" if long else "")
     return f"${m['cost_usd']:.2f}"
 
@@ -223,7 +223,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Claude subscription")      # subscriptions: paid by the month, not by the token
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -3243,7 +3243,7 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> list[tup
         m = s.get("meta") or {}
         cost = ""
         if m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
-            cost = f" · {'≈' if m.get('auth') == 'chatgpt' else ''}${float(m.get('cost_usd') or 0):.2f}"
+            cost = f" · {'≈' if session.on_plan(m) else ''}${float(m.get('cost_usd') or 0):.2f}"
         calls = f"{s['turns']} call{'s' * (s['turns'] != 1)}"
         title = s["title"] or "(no title)"
         if folders:                                  # the folder first, and a title short enough to leave it room

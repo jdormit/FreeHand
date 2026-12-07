@@ -105,3 +105,17 @@ def test_plan_sign_in_cost_is_labelled_as_api_equivalent(tmp_path):
     assert "≈$0.42 at API prices" in ui.status_text(agent)
     agent.meta["auth"] = "api_key"
     assert "· $0.42" in ui.status_text(agent) and "API prices" not in ui.status_text(agent)
+
+
+def test_claude_subscription_cost_is_labelled_like_the_chatgpt_plan(tmp_path):
+    from freehand import export
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    agent.meta.update(input_tokens=1000, cost_usd=0.42, auth="claude")
+    agent.save_meta()
+    (tmp_path / "s" / "session.json").write_text("{}", encoding="utf-8")   # what makes the folder a session
+    assert "≈$0.42 at API prices" in ui.status_text(agent)
+    assert ui.footer_parts(agent)[1] == "≈$0.42"
+    assert "≈$0.42" in ui.session_rows([{"meta": agent.meta, "turns": 1, "title": "t", "updated": 0}])[0][1]
+    page = export.export_html(tmp_path / "s")
+    assert "Cost at API prices" in page and "≈$0.42" in page

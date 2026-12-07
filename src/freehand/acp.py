@@ -173,8 +173,8 @@ class Conversation:
             return
         update: dict[str, Any] = {"used": int(state.get("context_tokens") or 0), "size": int(window)}
         meta = self.ctl.agent.meta
-        # On a ChatGPT plan the cost would be an estimate at API prices, not what the person pays.
-        if meta.get("cost_known", True) and meta.get("input_tokens") and meta.get("auth") != "chatgpt":
+        # On a subscription the cost would be an estimate at API prices, not what the person pays.
+        if meta.get("cost_known", True) and meta.get("input_tokens") and not session.on_plan(meta):
             update["cost"] = {"amount": round(float(meta.get("cost_usd") or 0), 6), "currency": "USD"}
         self.update(sessionUpdate="usage_update", **update)
 

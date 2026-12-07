@@ -138,3 +138,8 @@ def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
     config.update(provider="openai-responses", api_base="https://api.openai.com/v1")
     (c.dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     assert (row()["service"], row()["plan"]) == ("ChatGPT plan", True)
+    c.agent.meta["auth"] = "claude"                     # as after a call signed with the Claude sign-in
+    c.agent.save_meta()
+    config.update(provider="anthropic", api_base="https://api.anthropic.com", auth="claude")
+    (c.dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert (row()["service"], row()["plan"]) == ("Claude subscription", True)

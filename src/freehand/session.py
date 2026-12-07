@@ -26,6 +26,14 @@ from freehand.runtime import auth, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
+PLAN_AUTH = ("chatgpt", "claude")      # sign-ins billed by subscription: a session's cost is an estimate at API prices
+
+
+def on_plan(meta: dict[str, Any]) -> bool:
+    """Whether the session's last call was signed with a subscription, so its cost is not what the person pays."""
+    return meta.get("auth") in PLAN_AUTH
+
+
 CLAUDE_MODEL_GUIDANCE = "Freehand does not list subscription models. Enter a Claude model ID directly."
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
