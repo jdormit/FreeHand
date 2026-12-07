@@ -60,43 +60,6 @@ def servers(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if isinstance(found, dict) else {}
 
 
-SESSION_FILE = "mcp_servers.json"
-
-
-def session_servers(session_dir: Path | None) -> dict[str, dict[str, Any]]:
-    """Servers kept with one session (an ACP editor names its own when it opens a session): `freehand mcp` run by the
-    model finds them through $FREEHAND_SESSION, which its commands have."""
-    if session_dir is None:
-        return {}
-    try:
-        data = json.loads((session_dir / SESSION_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return servers({"mcp_servers": data})
-
-
-def save_session_servers(session_dir: Path, found: dict[str, dict[str, Any]]) -> None:
-    """Their env and headers can hold keys: readable by the person only, and removed when there are none."""
-    path = session_dir / SESSION_FILE
-    if not found:
-        path.unlink(missing_ok=True)
-        return
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(found, f, indent=1)
-    os.chmod(path, 0o600)
-
-
-def all_servers(settings: dict[str, Any], session_dir: Path | None = None) -> dict[str, dict[str, Any]]:
-    """The person's servers and the session's; a session's server of the same name is the one used there."""
-    return {**servers(settings), **session_servers(session_dir)}
-
-
-def current_session() -> Path | None:
-    value = os.environ.get("FREEHAND_SESSION")
-    return Path(value) if value else None
-
-
 def describe(spec: dict[str, Any]) -> str:
     if spec.get("url"):
         return str(spec["url"])

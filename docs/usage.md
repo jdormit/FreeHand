@@ -19,7 +19,6 @@ freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model 
 freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
 freehand skills           # the skills a session here is told about
 freehand web              # the same sessions in a browser window (see below)
-freehand acp              # serve the Agent Client Protocol, for an editor that starts Freehand (see below)
 freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
@@ -180,67 +179,6 @@ context before that, and a session without servers starts as it always did.
 
 A server is started (or connected to) for each call, with your permissions, like any other command. Tools are all
 this client asks a server for; a server's own requests (sampling, roots, elicitation) are declined. A repository cannot add servers.
-
-## In an editor (Agent Client Protocol)
-
-`freehand acp` makes Freehand an [Agent Client Protocol](https://agentclientprotocol.com) agent: an editor that
-speaks ACP starts it and talks to it over standard input and output. In Emacs, with
-[agent-shell](https://github.com/xenodium/agent-shell), define it as agent-shell defines its own agents:
-
-```elisp
-(defun my-freehand-agent-config ()
-  (agent-shell-make-agent-config
-   :identifier 'freehand
-   :mode-line-name "Freehand"
-   :buffer-name "Freehand"
-   :shell-prompt "Freehand> "
-   :shell-prompt-regexp "Freehand> "
-   :welcome-function #'agent-shell-welcome-message
-   :client-maker (lambda (buffer)
-                   (agent-shell--make-acp-client :command "freehand" :command-params '("acp")
-                                                 :context-buffer buffer))))
-
-(add-to-list 'agent-shell-agent-configs #'my-freehand-agent-config)
-```
-
-In Zed, add it under `agent_servers` in `settings.json`, then start a thread with it from the Agent Panel:
-
-```json
-{"agent_servers": {"Freehand": {"type": "custom", "command": "freehand", "args": ["acp"], "env": {}}}}
-```
-
-Each thread is a Freehand session like any other: it is in `freehand sessions`, the terminal and the browser open it,
-and the editor can list, load (with its history), resume and close them. What the model sees does not change: the
-same prompt, one bash tool, the same context in the first message. In the editor:
-
-- each command shows as a tool call, with its description as the title and its output as it runs;
-- the model and the reasoning effort are settings of the thread; a change made while the model works applies once it
-  is done;
-- your commands and skills are offered after `/`;
-- files you attach are named by path, or included with their text; images are sent as images;
-- stopping the thread stops the running command, as Esc does in the terminal;
-- a message sent while the model works waits for that turn to end, then runs as its own; stopping the thread drops
-  the ones waiting;
-- a message can also go into the running turn, read at the model's next step, as typing during a turn does in the
-  terminal. This is agent-shell's steering (`C-u` before sending, or set `agent-shell-busy-submit-default-function`
-  to `agent-shell-busy-submit-steer`), an extension other editors may not have.
-
-**Trust.** The first time you start a thread in a folder you have not decided about, an editor that shows forms asks
-the question the terminal asks (in agent-shell, forms are experimental: `(setq
-agent-shell-elicitation--experimental-feature-enabled t)`). Without forms, or if you dismiss it, the folder stays
-undecided and its `AGENTS.md` and skills are left out, and the thread has a "Trust this folder" setting (in
-agent-shell, `C-c C-s` or the header's `(+N)` menu) until its first message: setting it records your answer as the
-terminal does. agent-shell's `:default-config-options` can set it for every new thread, `(lambda () '(("trust" .
-"trusted")))`, which trusts each folder you open a thread in.
-
-The MCP servers the editor passes are kept with that session (`mcp_servers.json` in the session's folder, readable
-only by you) and reached like yours: the model is told their names and runs `freehand mcp` from bash. Servers over
-stdio and HTTP are supported, not the older SSE transport.
-
-There are no permission prompts here either: Freehand never asks the editor before running a command. Without a
-sign-in or key, starting a thread fails with what to run: `freehand login`, once, in a terminal. To see the messages
-an editor and Freehand exchange: `M-x agent-shell-toggle-logging`, then `M-x agent-shell-view-traffic` in
-agent-shell; `dev: open acp logs` in Zed.
 
 ## In a browser, and the desktop app
 

@@ -882,7 +882,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     from freehand import mcp, session
     settings = session.read_settings()
     raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
-    known = mcp.all_servers(settings, mcp.current_session())     # in a session: its own servers too
+    known = mcp.servers(settings)
     action = args.action or "list"
     if action == "list":
         for name, spec in known.items():
@@ -1004,11 +1004,6 @@ def cmd_web(args: argparse.Namespace) -> int:
                 c.worker.join(15)
         httpd.server_close()
     return 0
-
-
-def cmd_acp(args: argparse.Namespace) -> int:
-    from freehand import acp
-    return acp.main()
 
 
 def _dir_bytes(path: Path) -> int:
@@ -1339,8 +1334,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
                    "(what the desktop app uses)")
     p.set_defaults(func=cmd_web)
-    sub.add_parser("acp", help="serve the Agent Client Protocol on standard input and output, for editors that "
-                   "start Freehand as their agent").set_defaults(func=cmd_acp)
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")

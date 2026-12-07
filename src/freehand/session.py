@@ -1062,11 +1062,10 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     return list(found.values())
 
 
-def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, session_dir: Path | None = None) -> str:
+def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
-    own AGENTS.md, the project's, where the skills are, and which MCP servers there are (the person's, and those kept
-    with *session_dir*). *project* is False in a folder the person does not trust, whose AGENTS.md and skills are then
-    left out.
+    own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
+    folder the person does not trust, whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
     parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
     mine = user_file()
@@ -1082,7 +1081,7 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, sessi
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
     from freehand import mcp
-    names = list(mcp.all_servers(load_settings(), session_dir))
+    names = list(mcp.servers(load_settings()))
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
