@@ -279,3 +279,15 @@ def test_gateway_model_options_apply_even_when_route_uses_another_protocol(clien
     cfg = session.new_config(client.hub.cwd, interactive=True)
     assert cfg["provider"] == "anthropic" and cfg["context_window"] == 48000
     assert cfg["max_output_tokens"] == 500
+
+
+def test_write_settings_keeps_a_symlinked_config_linked(tmp_path):
+    target = tmp_path / "dotfiles" / "config.json"
+    target.parent.mkdir()
+    target.write_text("{}\n", encoding="utf-8")
+    link = session.settings_path()
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    session.write_settings({"model": "linked"})
+    assert link.is_symlink() and json.loads(target.read_text(encoding="utf-8")) == {"model": "linked"}
+    assert not list(link.parent.glob(".config.json.*.tmp")) and not list(target.parent.glob("*.tmp"))

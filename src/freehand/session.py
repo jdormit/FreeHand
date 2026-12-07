@@ -231,6 +231,8 @@ def _settings_lock() -> Iterator[None]:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
+    # Replace the symlink's target, not the link, so a config.json managed by stow or similar stays linked.
+    path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
