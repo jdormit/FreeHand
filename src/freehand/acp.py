@@ -134,7 +134,9 @@ class Conversation:
             if not self.active:
                 return
             kind = event["type"]
-            if kind in ("text", "reasoning"):
+            if kind == "model_call":
+                self.usage()
+            elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
@@ -149,6 +151,7 @@ class Conversation:
                 self.tool = None
             elif kind == "turn_end":
                 self.status = event["status"]
+                self.usage()
                 if self.status not in ("replied", "interrupted", "error"):
                     self.text("agent_message_chunk", event.get("summary", ""))
 
@@ -158,6 +161,19 @@ class Conversation:
         if text.lstrip().startswith("/"):
             text = usercommands.expand(self.ctl.cwd, text, self.trusted()) or text
         return text, images
+
+    def usage(self) -> None:
+        """How full the context window is, and what the session has cost when that is known."""
+        state = self.ctl.state()
+        window = state.get("context_window")
+        if not window:                                  # ACP needs both numbers
+            return
+        update: dict[str, Any] = {"used": int(state.get("context_tokens") or 0), "size": int(window)}
+        meta = self.ctl.agent.meta
+        # On a ChatGPT plan the cost would be an estimate at API prices, not what the person pays.
+        if meta.get("cost_known", True) and meta.get("input_tokens") and meta.get("auth") != "chatgpt":
+            update["cost"] = {"amount": round(float(meta.get("cost_usd") or 0), 6), "currency": "USD"}
+        self.update(sessionUpdate="usage_update", **update)
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = self.message(blocks)

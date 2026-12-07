@@ -631,3 +631,19 @@ def test_sessions_are_listed_resumed_without_replay_and_closed(peers, tmp_path):
         assert "first" in json.dumps(srv.requests[2]["input"])
     finally:
         srv.close()
+
+
+def test_context_use_and_cost_are_reported(peers, tmp_path):
+    srv = FakeResponses([[say("hello")]])
+    session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                            "model": "gpt-6-astra", "session_titles": "off", "context_window": 100000})
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
+        last = updates(peer, "usage_update")[-1]
+        assert last["size"] == 100000 and last["used"] > 0
+        assert last["cost"]["currency"] == "USD" and last["cost"]["amount"] > 0
+    finally:
+        srv.close()

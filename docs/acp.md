@@ -98,6 +98,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   connections; picking another connection's model moves the session to it, as `/model` does in the terminal.
   **Reasoning effort** lists the efforts the model takes. A change made during a turn applies when the turn ends.
   **Trust this folder** is offered until the first prompt of a new session; see **Trust and permissions**.
+- `usage_update`: how full the context window is, at each model call and turn end, when `context_window` is known;
+  with the session's cost in USD when its prices are known (not on a ChatGPT plan, where it would be an estimate).
 - `available_commands_update`: Freehand's commands, your command files and skills, sent when a session opens and
   when its trust changes. A prompt starting with `/name` is expanded as in the terminal.
 - `_session/steering` (an extension, announced as `_meta.steering` by `initialize`, which agent-shell uses): the
