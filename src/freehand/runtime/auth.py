@@ -295,8 +295,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _claude_exchange(**fields: str) -> dict[str, Any]:
+    # The token endpoint rejects urllib's default User-Agent before checking the grant.
     request = urllib.request.Request(CLAUDE_TOKEN_URL, method="POST", headers={
-        "Content-Type": "application/json", "Accept": "application/json"},
+        "Content-Type": "application/json", "Accept": "application/json", "User-Agent": AGENT_NAME},
         data=json.dumps({"client_id": CLAUDE_CLIENT_ID, **fields}).encode())
     try:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=60) as response:

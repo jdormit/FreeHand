@@ -27,6 +27,7 @@ def token_endpoint(monkeypatch):
         def open(self, request, timeout):
             assert request.full_url == auth.CLAUDE_TOKEN_URL and timeout == 60
             assert request.get_method() == "POST" and request.get_header("Content-type") == "application/json"
+            assert request.get_header("User-agent") == "Freehand"
             calls.append(json.loads(request.data))
             result = replies.pop(0)
             if isinstance(result, int):
@@ -68,6 +69,7 @@ def test_claude_cli_exchanges_code_and_owns_its_tokens(token_endpoint, isolated_
     assert q["state"] == ["pending-state"] and q["code_challenge_method"] == ["S256"]
     assert q["code_challenge"] == [auth.b64url(hashlib.sha256(b"private-verifier").digest())]
     assert q["redirect_uri"] == [auth.CLAUDE_CALLBACK]
+    assert set(q["scope"][0].split()) == {"user:profile", "user:inference", "user:sessions:claude_code"}
     assert calls == [{"grant_type": "authorization_code", "client_id": auth.CLAUDE_CLIENT_ID,
                       "code": "fake-code", "state": "pending-state", "code_verifier": "private-verifier",
                       "redirect_uri": auth.CLAUDE_CALLBACK}]
