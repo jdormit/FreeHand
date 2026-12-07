@@ -179,6 +179,28 @@ def test_skills_are_named_with_their_description_and_the_projects_only_in_a_trus
     assert "release" in out and "db-migrations" in out and str(theirs / "SKILL.md") in out
 
 
+
+def test_skills_in_the_shared_agents_folder_are_the_persons_own(tmp_path, isolated_home):
+    def skill(root, name, description):
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n")
+
+    shared = session.agents_home() / "skills"
+    skill(shared, "deploy", "shared deploy")
+    skill(shared, "lint", "shared lint")
+    skill(shared, "review", "shared review")
+    skill(isolated_home / "skills", "lint", "freehand lint")
+    skill(tmp_path / ".agents" / "skills", "review", "project review")
+
+    found = {s["name"]: s["description"] for s in session.skills(tmp_path)}
+    assert found == {"deploy": "shared deploy", "lint": "freehand lint", "review": "project review"}
+    # not the project's, so listed in a folder nobody trusts as well
+    untrusted = {s["name"]: s["description"] for s in session.skills(tmp_path, project=False)}
+    assert untrusted == {"deploy": "shared deploy", "lint": "freehand lint", "review": "shared review"}
+    # started in the home directory, ~/.agents/skills is looked in once
+    home = session.agents_home().parent
+    assert session.skill_dirs(home).count(shared) == 1
+
 # ---- headless ------------------------------------------------------------------------------------------------------ #
 def test_print_mode_expands_slash_commands_that_are_messages(tmp_path, monkeypatch):
     (auth.home() / "commands").mkdir(parents=True)

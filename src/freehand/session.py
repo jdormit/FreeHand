@@ -1022,14 +1022,21 @@ def front_matter(text: str) -> dict[str, str]:
     return out
 
 
+def agents_home() -> Path:
+    """~/.agents: the folder other agents share for the person's own skills (agentskills.io/integrate-skills)."""
+    return Path.home() / ".agents"
+
+
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
-    """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [auth.home() / "skills"]
+    """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's.
+    In each place .agents/skills comes before .freehand/skills, so Freehand's own copy of a skill wins."""
+    dirs = [agents_home() / "skills", auth.home() / "skills"]
     if project:
         cwd = cwd.resolve()
         for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
             dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
-    return dirs
+    # cwd may be the home directory itself, whose .agents/skills is then already the person's own
+    return list(dict.fromkeys(dirs))
 
 
 def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:

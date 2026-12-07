@@ -138,8 +138,10 @@ description: Cut a release: bump the version, tag, build, publish.
 1. ...
 ```
 
-Freehand looks in `~/.freehand/skills/`, and in a folder you trust also in `.agents/skills/` and
-`.freehand/skills/` of the repository and of the current directory. The model is told each skill's name,
+Freehand looks in `~/.agents/skills/` (the folder other agents share) and `~/.freehand/skills/`, and in a folder
+you trust also in `.agents/skills/` and `.freehand/skills/` of the repository and of the current directory. A
+project's skill replaces one of yours with the same name, and a `.freehand/skills/` skill replaces an `.agents/skills/`
+one. The model is told each skill's name,
 description and path, and reads the file itself when a task matches; nothing of a skill is in the context until
 then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
 it was. `/NAME` (a skill's name) asks the model to use that skill.
