@@ -130,6 +130,9 @@ class Conversation:
                         content=[{"type": "content", "content": {"type": "text", "text": text}}])
 
     def event(self, event: dict[str, Any]) -> None:
+        if event["type"] == "title" and event.get("title"):    # named after the turn, maybe once it has ended
+            self.update(sessionUpdate="session_info_update", title=event["title"])
+            return
         with self.lock:
             if not self.active:
                 return

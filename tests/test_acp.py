@@ -647,3 +647,20 @@ def test_context_use_and_cost_are_reported(peers, tmp_path):
         assert last["cost"]["currency"] == "USD" and last["cost"]["amount"] > 0
     finally:
         srv.close()
+
+
+def test_the_title_given_after_the_first_exchange_is_sent(peers, tmp_path):
+    srv = FakeResponses([[say("Hello there.")], [say("Greeting the agent")]])
+    session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                            "model": "offline"})
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
+        named = peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate")
+                           == "session_info_update")
+        assert named["params"] == {"sessionId": sid, "update": {"sessionUpdate": "session_info_update",
+                                                                 "title": "Greeting the agent"}}
+    finally:
+        srv.close()
