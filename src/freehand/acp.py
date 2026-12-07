@@ -17,10 +17,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
+TRUST = "trust"
+# The value of a model another saved connection serves: picking it moves the session to that connection.
+OTHER_CONNECTION = "freehand-connection:"
+DEFERRED = object()     # a request answered later, from another thread
 
 
 class RpcError(Exception):
@@ -95,6 +99,11 @@ class Conversation:
         self.tool: str | None = None
         self.output = ""
         self.finished: threading.Thread | None = None
+        # Prompts sent while one runs wait their turn, each with its own response; a cancel drops them.
+        self.waiting: list[tuple[Any, str, list[tuple[str, bytes]], Callable[[Any, dict], None]]] = []
+        self.prompted = False
+        self.models: list[str] = []
+        self.others: list[tuple[dict[str, Any], list[str]]] = []
         ctl.listeners.append(self.event)
 
     def update(self, **update: Any) -> None:
@@ -144,16 +153,26 @@ class Conversation:
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
         with self.lock:
-            if self.active:
-                raise RpcError(-32000, "A prompt is already running in this session.")
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
-            self.active, self.cancelled, self.status = True, False, "error"
+            if self.active:
+                self.waiting.append((rid, text, images, finish))
+                return
+            self.active = True
         try:
-            self.ctl.send(text, images)
+            self.start(rid, text, images, finish)
         except Exception:
             self.active = False
             raise
+
+    def start(self, rid: Any, text: str, images: list[tuple[str, bytes]],
+              finish: Callable[[Any, dict], None]) -> None:
+        with self.lock:
+            self.cancelled, self.status = False, "error"
+            offered, self.prompted = self.ctl.fresh and not self.prompted, True
+        self.ctl.send(text, images)
+        if offered:                                    # the folder's trust is settled by the first message
+            self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
 
         def wait() -> None:
             self.ctl.worker.join()
@@ -174,14 +193,132 @@ class Conversation:
                     else:
                         reply = {"error": {"code": -32603,
                                            "message": "The Freehand turn failed or reached a usage limit."}}
-                    self.active = False
                     finish(rid, reply)
+                    self.next()
                     return
 
         self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
         self.finished.start()
 
+    def next(self) -> None:
+        """Start the prompt that waited longest, or become idle."""
+        while True:
+            with self.lock:
+                if not self.waiting or self.ctl.closed:
+                    self.active = False
+                    return
+                rid, text, images, finish = self.waiting.pop(0)
+            try:
+                self.start(rid, text, images, finish)
+                return
+            except Exception:  # noqa: BLE001  (its own error; the ones after it still run)
+                finish(rid, {"error": {"code": -32000, "message": "Freehand could not start this prompt."}})
+
+    def steer(self, blocks: Any, meta: Any) -> dict[str, Any]:
+        """agent-shell's `_session/steering`: the text joins the running turn and the model reads it at its next
+        step, as a message typed during a turn does in the terminal."""
+        text, images = content(blocks)
+        steering = meta.get("steering") if isinstance(meta, dict) else None
+        idle = isinstance(steering, dict) and steering.get("idleBehavior") == "promptRequired"
+        # The controller's lock first: its events reach event() holding it.
+        with self.ctl.lock, self.lock:
+            if self.active and not self.cancelled and self.ctl.busy and not self.ctl.stopping:
+                try:
+                    self.ctl.send(text, images, mode="steer")
+                except control.ControlError:
+                    return {"outcome": "failed"}
+                return {"outcome": "injected"}
+        return {"outcome": "promptRequired" if idle else "failed"}
+
+    # ---- what the client can choose: model, reasoning effort, and trust until the first message ---------------- #
+    def trusted(self) -> bool:
+        return self.ctl.agent.cfg.get("project_instructions", True) is not False
+
+    def config_options(self) -> list[dict[str, Any]]:
+        cfg, pending = self.ctl.agent.cfg, self.ctl.pending
+        model = str(pending.get("model") or cfg.get("model") or "")
+        models = list(dict.fromkeys([model, *self.models])) if model else list(self.models)
+        choices = [{"value": m, "name": m} for m in models]
+        choices += [{"value": f"{OTHER_CONNECTION}{c['id']}:{m}", "name": f"{m} ({c['name']})"}
+                    for c, found in self.others for m in found]
+        options = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+                    "options": choices}]
+        efforts = session.model_efforts(cfg, model)
+        if efforts:
+            effort = str(pending.get("reasoning_effort") or cfg.get("reasoning_effort") or "")
+            if effort not in efforts:
+                effort = str(session.fit_effort(effort, efforts))
+            options.append({"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+                            "type": "select", "currentValue": effort,
+                            "options": [{"value": e, "name": ui.effort_label(e, efforts)} for e in efforts]})
+        if self.ctl.fresh and not self.prompted:   # it decides what the first message carries
+            options.append({"id": TRUST, "name": "Trust this folder",
+                            "description": "Whether its AGENTS.md and project skills are given to the model",
+                            "type": "select", "currentValue": "trusted" if self.trusted() else "untrusted",
+                            "options": [{"value": "trusted", "name": "Trusted",
+                                         "description": "its AGENTS.md and project skills are loaded"},
+                                        {"value": "untrusted", "name": "Not trusted",
+                                         "description": "its AGENTS.md and project skills are left out"}]})
+        return options
+
+    def set_option(self, key: Any, value: Any) -> list[dict[str, Any]]:
+        option = next((o for o in self.config_options() if o["id"] == key), None)
+        if option is None or value not in [o["value"] for o in option["options"]]:
+            raise RpcError(-32602, "Unknown configuration option or value.")
+        if key == TRUST:
+            self.set_trust(value == "trusted")
+            return self.config_options()
+        connection = None
+        if key == "model" and value.startswith(OTHER_CONNECTION):
+            connection, value = value[len(OTHER_CONNECTION):].split(":", 1)
+        try:
+            self.ctl.configure(key, value, connection)     # during a turn: applied once it is over
+        except control.ControlError as exc:
+            raise RpcError(-32602, str(exc)) from None
+        if connection is not None:                         # the session's own list and the others are another's now
+            self.models = [value]
+            self.others = [(c, found) for c, found in self.others if c["id"] != connection]
+            self.find_models()
+        if key == "model":
+            efforts = session.model_efforts(self.ctl.agent.cfg, value)
+            effort = self.ctl.pending.get("reasoning_effort") or self.ctl.agent.cfg.get("reasoning_effort")
+            if efforts and effort not in efforts:
+                self.ctl.configure("reasoning_effort", session.fit_effort(effort, efforts))
+        return self.config_options()
+
+    def set_trust(self, trusted: bool) -> None:
+        """Recorded for the folder, as the terminal records its answer, and used by this session."""
+        session.set_trust(self.ctl.cwd, trusted)
+        path = self.ctl.dir / "config.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg["project_instructions"] = trusted
+        session._atomic_write_json(path, cfg)
+        self.ctl.agent.cfg["project_instructions"] = trusted
+
+    def find_models(self) -> None:
+        """Listing models can be a network call, so it runs in the background; the client is told of changes."""
+        def fetch() -> None:
+            cfg = dict(self.ctl.agent.cfg)
+            try:
+                found = [m for m in ui.offered_models(cfg) if isinstance(m, str) and m]
+            except Exception:  # noqa: BLE001  (no key or no network: the current model is still offered)
+                found = []
+            try:
+                others = [(c, [m for m in got if isinstance(m, str) and m])
+                          for c, got in ui.other_models(cfg, self.ctl.cwd) if isinstance(got, list)]
+            except Exception:  # noqa: BLE001
+                others = []
+            if self.ctl.closed or ((found or self.models) == self.models and others == self.others):
+                return
+            self.models, self.others = found or self.models, others
+            self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
+        threading.Thread(target=fetch, name="freehand-acp-models", daemon=True).start()
+
     def cancel(self) -> None:
+        with self.lock:
+            dropped, self.waiting = self.waiting, []
+        for rid, _, _, finish in dropped:
+            finish(rid, {"result": {"stopReason": "cancelled"}})
         with self.lock:
             if not self.active:
                 return
@@ -227,17 +364,62 @@ class Server:
         self.sessions: dict[str, Conversation] = {}
         self.pending: set[Any] = set()
         self.lock = threading.Lock()
+        self.forms = False                              # the client can show a form (elicitation)
+        self.asked: dict[str, list[Any]] = {}           # our requests waiting for the client's answer
+        self.closing = False
+        self.then: Callable[[], None] | None = None     # sent after the response being written
 
-    def finish(self, rid: Any, reply: dict[str, Any]) -> None:
+    def ask(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """A request to the client; its result, or None after an error or once the client has gone."""
+        rid = "freehand-" + uuid.uuid4().hex
+        box: list[Any] = [threading.Event(), None]
+        with self.lock:
+            if self.closing:
+                return None
+            self.asked[rid] = box
+        self.write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        box[0].wait()
+        result = box[1].get("result") if isinstance(box[1], dict) else None
+        return result if isinstance(result, dict) else None
+
+    def ask_trust(self, cwd: Path) -> None:
+        """Asked as the terminal asks it. Declined or unanswered, the folder stays undecided, and the session's
+        trust option can still settle it before the first message."""
+        result = self.ask("elicitation/create", {
+            "mode": "form",
+            "message": f"Do you trust the files in this folder?\n{session.project_key(cwd)}\n\nEither way, commands "
+                       "run with your permissions: Freehand has no sandbox. Use a container for code you do not trust.",
+            "requestedSchema": {"type": "object", "required": [TRUST], "properties": {TRUST: {
+                "type": "string", "title": "Trust this folder",
+                "oneOf": [{"const": "trusted", "title": "Yes, I trust this folder",
+                           "description": "its AGENTS.md and project skills are loaded"},
+                          {"const": "untrusted", "title": "No",
+                           "description": "its AGENTS.md and project skills are left out"}]}}}})
+        answer = result.get("content") if result and result.get("action") == "accept" else None
+        choice = answer.get(TRUST) if isinstance(answer, dict) else None
+        if choice in ("trusted", "untrusted"):
+            session.set_trust(cwd, choice == "trusted")
+
+    def finish(self, rid: Any, reply: dict[str, Any], then: Callable[[], None] | None = None) -> None:
         with self.lock:
             self.write({"jsonrpc": "2.0", "id": rid, **reply})
             self.pending.discard(rid)
+        if then is not None:
+            then()
 
     def receive(self, raw: bytes) -> None:
         try:
             msg = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            return
+        if (isinstance(msg, dict) and "method" not in msg and isinstance(msg.get("id"), str)
+                and ("result" in msg or "error" in msg)):
+            with self.lock:                             # the client's answer to one of our requests
+                box = self.asked.pop(msg["id"], None)
+            if box is not None:
+                box[1] = msg
+                box[0].set()
             return
         if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str)
                 or ("id" in msg and type(msg["id"]) not in (int, str, type(None)))):
@@ -255,27 +437,31 @@ class Server:
                                 "error": {"code": -32600, "message": "Duplicate outstanding request id"}})
                     return
                 self.pending.add(rid)
+        params = msg.get("params", {})
+        self.then = None
+        reply = self.reply(lambda: self.dispatch(method, params, rid))
+        if reply is not None and not notification:
+            self.finish(rid, reply, self.then)
+
+    @staticmethod
+    def reply(run: Callable[[], Any]) -> dict[str, Any] | None:
+        """The response to a request, or None when it is answered later."""
         try:
-            params = msg.get("params", {})
-            if not isinstance(params, dict):
-                raise RpcError(-32602, "params must be an object.")
-            result = self.dispatch(method, params, rid)
-            if method == "session/prompt":
-                return
-            reply = {"result": result}
+            result = run()
+            return None if result is DEFERRED else {"result": result}
         except RpcError as exc:
-            reply = {"error": {"code": exc.code, "message": exc.message}}
+            return {"error": {"code": exc.code, "message": exc.message}}
         except ValueError:
-            reply = {"error": {"code": -32602, "message": "Invalid session or MCP configuration."}}
+            return {"error": {"code": -32602, "message": "Invalid session or MCP configuration."}}
         except control.ControlError:
-            reply = {"error": {"code": -32000, "message": "Session is busy or unavailable."}}
+            return {"error": {"code": -32000, "message": "Session is busy or unavailable."}}
         except Exception:
             # Client MCP values and provider errors may carry secrets. Protocol diagnostics must not echo them.
-            reply = {"error": {"code": -32603, "message": "Freehand could not complete the request."}}
-        if not notification:
-            self.finish(rid, reply)
+            return {"error": {"code": -32603, "message": "Freehand could not complete the request."}}
 
-    def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> dict[str, Any]:
+    def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> Any:
+        if not isinstance(params, dict):
+            raise RpcError(-32602, "params must be an object.")
         if method == "initialize":
             if self.initialized:
                 raise RpcError(-32600, "Already initialized.")
@@ -284,15 +470,31 @@ class Server:
             if not isinstance(params.get("clientCapabilities", {}), dict):
                 raise RpcError(-32602, "clientCapabilities must be an object.")
             self.initialized = True
+            asks = (params.get("clientCapabilities") or {}).get("elicitation")
+            self.forms = isinstance(asks, dict) and "form" in asks    # Emacs' acp.el names it with an empty value
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
-                                          "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
+                                          "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": [],
+                    # not ACP itself: a prompt sent into the running turn (agent-shell's `_session/steering`)
+                    "_meta": {"steering": {"supported": True}}}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
+        if method == "session/new" and self.forms and session.trust(self.folder(params)) is None:
+            # The client's answer arrives on the thread that reads, so the question is asked from another.
+            def ask() -> None:
+                self.ask_trust(self.folder(params))
+                then: list[Callable[[], None]] = []
+                reply = self.reply(lambda: self.open(params, load=False, then=then))
+                self.finish(rid, reply or {}, then[0] if then else None)
+            threading.Thread(target=ask, name="freehand-acp-trust", daemon=True).start()
+            return DEFERRED
         if method in ("session/new", "session/load"):
-            return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+            then = []
+            result = self.open(params, load=method == "session/load", then=then)
+            self.then = then[0]
+            return result
+        if method not in ("session/prompt", "session/cancel", "session/set_config_option", "_session/steering"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -300,17 +502,27 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/set_config_option":
+            return {"configOptions": conv.set_option(params.get("configId"), params.get("value"))}
+        elif method == "_session/steering":
+            return conv.steer(params.get("prompt"), params.get("_meta"))
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
+            return DEFERRED
         return {}
 
-    def open(self, params: dict[str, Any], *, load: bool) -> dict[str, Any]:
-        if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
-            raise RpcError(-32001, "Too many open sessions; start another ACP connection.")
+    @staticmethod
+    def folder(params: dict[str, Any]) -> Path:
         cwd = Path(string(params, "cwd"))
         if not cwd.is_absolute() or not cwd.is_dir():
             raise RpcError(-32602, "cwd must be an existing absolute directory.")
-        cwd = cwd.resolve()
+        return cwd.resolve()
+
+    def open(self, params: dict[str, Any], *, load: bool, then: list[Callable[[], None]]) -> dict[str, Any]:
+        """*then* receives what to do once the response is out: list the models to choose from."""
+        if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
+            raise RpcError(-32001, "Too many open sessions; start another ACP connection.")
+        cwd = self.folder(params)
         specs = acp_mcp.validate(params.get("mcpServers"), cwd)
         if load:
             sid = string(params, "sessionId")
@@ -354,9 +566,15 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        then.append(conv.find_models)
+        options = {"configOptions": conv.config_options()}
+        return options if load else {"sessionId": directory.name, **options}
 
     def close(self) -> None:
+        with self.lock:                                 # nobody answers our requests any more
+            self.closing = True
+            for box in self.asked.values():
+                box[0].set()
         for conv in self.sessions.values():
             conv.cancel()
         for conv in self.sessions.values():

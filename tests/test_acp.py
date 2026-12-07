@@ -168,9 +168,9 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
         os.kill(pid, 0)
-        busy = peer.response(peer.prompt(sid, "must not steer"))
-        assert "error" in busy
+        waiting = peer.prompt(sid, "waits for the running turn")
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(waiting)["result"] == {"stopReason": "cancelled"}
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
@@ -443,3 +443,136 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def answer(peer, rid, result):
+    peer.proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n").encode())
+    peer.proc.stdin.flush()
+
+
+def options(found):
+    return {o["id"]: o for o in found}
+
+
+def test_a_prompt_sent_during_a_turn_waits_and_gets_its_own_response(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 1")], [say("first done")], [say("second done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        first = peer.prompt(sid, "first")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        second = peer.prompt(sid, "second question")
+        assert peer.response(first)["result"] == {"stopReason": "end_turn"}
+        answered = len(peer.seen)
+        assert peer.response(second)["result"] == {"stopReason": "end_turn"}
+        later = "".join(m["params"]["update"].get("content", {}).get("text", "") for m in peer.seen[answered:]
+                        if m.get("method") == "session/update")
+        assert "second done" in later and "first done" not in later
+        assert "second question" in json.dumps(srv.requests[2]["input"][-1])
+    finally:
+        srv.close()
+
+
+def test_steering_joins_the_running_turn_and_is_refused_when_idle(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 1")], [say("steered")]])
+    configure(srv)
+    try:
+        peer = peers()
+        assert peer.initialize()["_meta"]["steering"]["supported"] is True
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "start")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        steer = {"sessionId": sid, "prompt": [{"type": "text", "text": "use tabs please"}]}
+        assert peer.request("_session/steering", steer) == {"outcome": "injected"}
+        assert peer.response(rid)["result"] == {"stopReason": "end_turn"}
+        assert len(srv.requests) == 2 and "use tabs please" in json.dumps(srv.requests[1]["input"])
+        idle = {**steer, "_meta": {"steering": {"idleBehavior": "promptRequired"}}}
+        assert peer.request("_session/steering", idle) == {"outcome": "promptRequired"}
+        assert peer.request("_session/steering", steer) == {"outcome": "failed"}
+    finally:
+        srv.close()
+
+
+def test_a_client_with_forms_is_asked_whether_to_trust_a_new_folder(peers, tmp_path):
+    (tmp_path / "AGENTS.md").write_text("PROJECT-RULE-MARKER\n")
+    srv = FakeResponses([[say("ok")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
+        rid = peer.send("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        asked = peer.until(lambda m: m.get("method") == "elicitation/create")
+        assert str(tmp_path.resolve()) in asked["params"]["message"]
+        answer(peer, asked["id"], {"action": "accept", "content": {"trust": "trusted"}})
+        result = peer.response(rid)["result"]
+        assert session.trust(tmp_path) is True
+        assert "trust" in options(result["configOptions"])
+        assert peer.response(peer.prompt(result["sessionId"], "hi"))["result"]["stopReason"] == "end_turn"
+        assert "PROJECT-RULE-MARKER" in json.dumps(srv.requests[0]["input"])
+        # A folder already decided is not asked about again.
+        assert "sessionId" in peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        assert sum(m.get("method") == "elicitation/create" for m in peer.seen) == 1
+    finally:
+        srv.close()
+
+
+def test_the_trust_option_settles_an_undecided_folder_before_the_first_message(peers, tmp_path):
+    (tmp_path / "AGENTS.md").write_text("PROJECT-RULE-MARKER\n")
+    srv = FakeResponses([[say("ok")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        result = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = result["sessionId"]
+        assert options(result["configOptions"])["trust"]["currentValue"] == "untrusted"
+        got = peer.request("session/set_config_option", {"sessionId": sid, "configId": "trust", "value": "trusted"})
+        assert options(got["configOptions"])["trust"]["currentValue"] == "trusted"
+        assert session.trust(tmp_path) is True
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
+        assert "PROJECT-RULE-MARKER" in json.dumps(srv.requests[0]["input"])
+        assert any("trust" not in options(u["configOptions"]) for u in updates(peer, "config_option_update"))
+        late = peer.response(peer.send("session/set_config_option",
+                                       {"sessionId": sid, "configId": "trust", "value": "untrusted"}))
+        assert late["error"]["code"] == -32602
+    finally:
+        srv.close()
+
+
+def test_models_of_other_connections_are_offered_and_picking_one_moves_the_session(peers, tmp_path):
+    srv = FakeResponses([])
+    configure(srv)
+    try:
+        a = {"provider": "openai-responses", "api_base": srv.url, "api_key_env": "ACP_TEST_KEY", "model": "offline"}
+        b = {"provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "auth": "none", "model": "other-m"}
+        settings = session.load_settings()
+        settings.update(active_connection="a", connections={
+            "a": {"name": "Main", "config": a, "models": ["offline", "fake-a"]},
+            "b": {"name": "Local", "config": b, "models": ["other-m"]}})
+        session.write_settings(settings)
+        peer = peers()
+        peer.initialize()
+        result = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = result["sessionId"]
+        assert options(result["configOptions"])["model"]["currentValue"] == "offline"
+        value = "freehand-connection:b:other-m"
+
+        def offers(m):
+            update = m.get("params", {}).get("update", {})
+            return update.get("sessionUpdate") == "config_option_update" and any(
+                o["value"] == value for o in options(update["configOptions"])["model"]["options"])
+        update = peer.until(offers)["params"]["update"]
+        names = {o["value"]: o["name"] for o in options(update["configOptions"])["model"]["options"]}
+        assert names[value] == "other-m (Local)" and "fake-a" in names
+        bad = peer.response(peer.send("session/set_config_option",
+                                      {"sessionId": sid, "configId": "model", "value": "not-offered"}))
+        assert bad["error"]["code"] == -32602
+        got = peer.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": value})
+        assert options(got["configOptions"])["model"]["currentValue"] == "other-m"
+        cfg = json.loads((session.sessions_dir() / sid / "config.json").read_text())
+        assert (cfg["connection_id"], cfg["provider"]) == ("b", "openai-chat")
+        assert session.load_settings()["active_connection"] == "a"
+    finally:
+        srv.close()

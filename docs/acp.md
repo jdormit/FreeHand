@@ -23,10 +23,10 @@ Set defaults through Freehand's normal configuration, or put per-process overrid
 freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model acp
 ```
 
-Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. ACP model/mode
-selectors are not exposed in this version. Clients launched outside a terminal may have a different `PATH` and
-environment; use an absolute executable path and arrange for any required API-key environment variable to be
-inherited. Do not put keys in command-line arguments.
+Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. To change the model or
+reasoning effort of a session, use the client's session options (see below). Clients launched outside a terminal may
+have a different `PATH` and environment; use an absolute executable path and arrange for any required API-key
+environment variable to be inherited. Do not put keys in command-line arguments.
 
 ### Zed
 
@@ -89,15 +89,24 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/set_config_option`: the session's options, returned by `session/new` and `session/load` and updated with
+  `config_option_update`. **Model** lists the models of the session's connection and of your other saved
+  connections; picking another connection's model moves the session to it, as `/model` does in the terminal.
+  **Reasoning effort** lists the efforts the model takes. A change made during a turn applies when the turn ends.
+  **Trust this folder** is offered until the first prompt of a new session; see **Trust and permissions**.
+- `_session/steering` (an extension, announced as `_meta.steering` by `initialize`, which agent-shell uses): the
+  prompt joins the running turn and the model reads it at its next step. With no turn running the result is
+  `promptRequired` when the request's `_meta.steering.idleBehavior` asks for that, and `failed` otherwise.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
 audio are not supported. Image handling reuses Freehand's existing PNG/JPEG/GIF/WebP support, with up to eight images
 per prompt; the selected model must also support images.
 
-Different sessions can run concurrently in one process. A second prompt in an already-busy session is rejected, not
-silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
-the connection cancels active turns and releases its MCP resources; saved history remains on disk.
+Different sessions can run concurrently in one process. A prompt sent while another runs in the same session waits for
+it and then runs as its own turn, with its own response; `session/cancel` also cancels the prompts waiting. One ACP
+process owns each session's client MCP binding at a time. Closing the connection cancels active turns and releases its
+MCP resources; saved history remains on disk.
 
 There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
 permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
@@ -137,8 +146,14 @@ these commands. Client-supplied stdio MCP servers execute code as the same user;
 Session isolation prevents accidental configuration crossover, not access by another process running as you.
 
 Opening an ACP session does not automatically trust its project. Existing Freehand project-trust decisions determine
-whether project instructions and skills are included, exactly as with other session entry points. Run Freehand
-interactively in the project if you want to make that trust decision. See [security.md](security.md).
+whether project instructions and skills are included, exactly as with other session entry points; a folder you have
+not decided about is treated as untrusted. To decide over ACP:
+
+- A client that supports elicitation forms (`clientCapabilities.elicitation.form`) is asked during `session/new`, as
+  the terminal asks. Declining leaves the folder undecided.
+- The **Trust this folder** session option records the decision before the first prompt.
+
+Either way the answer is recorded for the folder, as the terminal's is. See [security.md](security.md).
 
 Freehand supports macOS and Linux, and Windows through WSL. In WSL the agent, `cwd`, command paths and loopback MCP
 endpoint must be reachable from the same environment; a Windows host's `127.0.0.1` is not necessarily the agent's.
