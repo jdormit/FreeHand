@@ -762,13 +762,56 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     return app.run()
 
 
+def session_row(r: dict[str, Any]) -> dict[str, Any]:
+    """What `sessions list --json` says of a session, for editors and scripts that keep their own list of them."""
+    import json
+    from freehand import session
+    d = Path(r["path"])
+    m = r.get("meta") or {}
+    try:
+        config = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = {}
+    try:
+        last = json.loads((d / ".state" / "workbench.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        last = {}
+    config, last = (x if isinstance(x, dict) else {} for x in (config, last))
+    return {"id": r["id"], "path": str(d), "title": r.get("title") or "", "cwd": r.get("cwd"),
+            "project": session.project_path(r), "created": r.get("created"), "updated": r["updated"],
+            "asked": r["asked"], "turns": r.get("turns", 0), "interactive": bool(r.get("interactive")),
+            "pinned": bool(r.get("pinned")), "archived": bool(r.get("archived")),
+            "running": session.running(d), "status": m.get("status"), "summary": m.get("finish_summary"),
+            "outcome": last.get("outcome"), "outcome_time": last.get("time"),
+            "cost_usd": m.get("cost_usd"), "cost_known": m.get("cost_known", True),
+            "context_tokens": m.get("last_context_tokens"), "context_window": config.get("context_window"),
+            "model": config.get("model"), "effort": config.get("reasoning_effort")}
+
+
 def cmd_sessions(args: argparse.Namespace) -> int:
     from freehand import session
-    if args.action in ("rm", "export"):
+    if args.action != "list":
         d = session.find(args.id) if args.id else None
         if d is None:
             print(f"No single session matches {args.id!r} (see `freehand sessions`).", file=sys.stderr)
             return 1
+        if args.action == "rename":
+            if not (args.title or "").strip():
+                print("rename needs --title.", file=sys.stderr)
+                return 1
+            session.set_title(d, args.title.strip())
+            return 0
+        if args.action in ("pin", "unpin", "archive", "unarchive"):
+            name = "pinned" if args.action.endswith("pin") else "archived"
+            session.set_flag(d, name, not args.action.startswith("un"))
+            return 0
+        if args.action == "trash":
+            try:
+                print(f"Moved {d.name} to {session.trash(d)}")
+            except RuntimeError as e:
+                print(f"Not moved: {e}.", file=sys.stderr)
+                return 1
+            return 0
         if args.action == "export":
             from freehand import export
             html = args.html or bool(args.output and args.output.lower().endswith((".html", ".htm")))
@@ -790,6 +833,10 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     rows = session.all_sessions()
     if not args.all:
         rows = [r for r in rows if r.get("cwd") == str(Path.cwd())]
+    if args.json:
+        import json
+        print(json.dumps([session_row(r) for r in rows[: args.limit]], indent=1))
+        return 0
     for r in rows[: args.limit]:
         m = r.get("meta") or {}
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["updated"]))
@@ -1300,13 +1347,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")
     p.set_defaults(func=cmd_models)
     p = sub.add_parser("sessions", help="list, export or delete sessions")
-    p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
+    p.add_argument("action", nargs="?", default="list",
+                   choices=["list", "export", "rm", "trash", "rename", "pin", "unpin", "archive", "unarchive"])
     p.add_argument("id", nargs="?", help="session ID (a unique prefix is enough)")
     p.add_argument("--all", action="store_true", help="list sessions from every directory")
     p.add_argument("--limit", type=int, default=30)
     p.add_argument("-o", "--output", help="export: write to this file instead of stdout (.html for a web page)")
     p.add_argument("--html", action="store_true", help="export: a self-contained web page instead of Markdown")
     p.add_argument("-y", "--yes", action="store_true", help="rm: do not ask")
+    p.add_argument("--json", action="store_true", help="list: one JSON array, with whether each session runs a turn")
+    p.add_argument("--title", help="rename: the new title")
     p.set_defaults(func=cmd_sessions)
     p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")

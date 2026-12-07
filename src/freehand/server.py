@@ -344,18 +344,9 @@ class Hub:
                 "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
 
     def flag(self, sid: str, name: str, on: bool) -> None:
-        """Pin a session to the top of its project, or archive it out of the list (search still finds it). Kept in
-        its session.json, as its title is."""
+        """Pin a session or archive it, and tell the other tabs."""
         c = self.controller(sid)
-        path = c.dir / "session.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if on:
-            data[name] = True
-        else:
-            data.pop(name, None)
-        if name == "archived" and on:
-            data.pop("pinned", None)                         # an archived session is out of the list, pins too
-        session._atomic_write_json(path, data)
+        session.set_flag(c.dir, name, on)
         c.emit({"type": "flags", "state": c.state()})       # the other tabs
 
     def search(self, q: str, limit: int = 40) -> list[dict[str, Any]]:

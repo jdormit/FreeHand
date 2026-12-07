@@ -794,6 +794,42 @@ def _move_to_trash(d: Path) -> Path:
     return target
 
 
+def set_flag(d: Path, name: str, on: bool) -> None:
+    """Pin a session to the top of its project, or archive it out of the list (search still finds it). Kept in
+    its session.json, as its title is."""
+    path = d / "session.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if on:
+        data[name] = True
+    else:
+        data.pop(name, None)
+    if name == "archived" and on:
+        data.pop("pinned", None)                         # an archived session is out of the list, pins too
+    _atomic_write_json(path, data)
+
+
+def running(d: Path) -> bool:
+    """Whether a Freehand process runs a turn of this session now: a turn holds the session's lock throughout, and
+    the lock goes with a process that dies, where meta.json's status would stay "running"."""
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(d / ".state" / "session.lock", os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 def set_title(d: Path, title: str) -> None:
     path = d / "session.json"
     data = json.loads(path.read_text(encoding="utf-8"))
