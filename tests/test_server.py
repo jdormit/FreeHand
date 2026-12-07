@@ -213,7 +213,9 @@ def test_only_the_page_that_holds_the_token_is_answered(client):
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
     with opener.open(f"{client.base}/?token={client.hub.token}", timeout=20) as page:   # what `freehand web` opens
         # a same-site refresh, not a redirect, so a link followed from another app still keeps the cookie
-        assert page.status == 200 and 'http-equiv="refresh" content="0; url=/"' in page.read().decode()
+        body = page.read().decode()
+        assert page.status == 200 and 'location.replace("/" + location.hash)' in body
+        assert 'http-equiv="refresh" content="0; url=/"' in body
     with opener.open(client.base + "/", timeout=20) as page:
         html = page.read().decode()
         assert "<title>Freehand</title>" in html

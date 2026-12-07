@@ -807,9 +807,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(403, b"This link is not valid for the running server.\n", "text/plain; charset=utf-8")
                 return
             # Not a redirect: when the link was followed from another site or app, a browser treats the redirect as
-            # cross-site too and leaves the SameSite=Strict cookie out. A refresh from this page is same-site.
+            # cross-site too and leaves the SameSite=Strict cookie out. A navigation from this page is same-site.
+            # The script keeps the fragment (a session to open), which the 303 used to carry and a refresh drops.
             cookie = f"{self.cookie()}={self.hub.token}; HttpOnly; SameSite=Strict; Path=/"
-            self.reply(200, b'<!doctype html><meta http-equiv="refresh" content="0; url=/">\n',
+            self.reply(200, b'<!doctype html><script>location.replace("/" + location.hash)</script>'
+                       b'<noscript><meta http-equiv="refresh" content="0; url=/"></noscript>\n',
                        "text/html; charset=utf-8", {"Set-Cookie": cookie})
             return
         if not self.allowed(changing=False):
