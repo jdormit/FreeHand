@@ -212,8 +212,11 @@ def test_only_the_page_that_holds_the_token_is_answered(client):
 
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
     with opener.open(f"{client.base}/?token={client.hub.token}", timeout=20) as page:   # what `freehand web` opens
+        # a same-site refresh, not a redirect, so a link followed from another app still keeps the cookie
+        assert page.status == 200 and 'http-equiv="refresh" content="0; url=/"' in page.read().decode()
+    with opener.open(client.base + "/", timeout=20) as page:
         html = page.read().decode()
-        assert page.url == client.base + "/" and "<title>Freehand</title>" in html
+        assert "<title>Freehand</title>" in html
         assert "default-src 'self'" in page.headers["Content-Security-Policy"]
     with opener.open(client.base + "/api/state", timeout=20) as resp:                   # now by the cookie alone
         assert json.loads(resp.read())["version"]
@@ -253,7 +256,8 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
         started = json.loads(proc.stdout.readline())
         assert started["url"].startswith("http://127.0.0.1:") and "?token=" in started["url"]
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
-        with opener.open(started["url"], timeout=20) as page:
+        opener.open(started["url"], timeout=20).read()
+        with opener.open(started["url"].split("/?")[0] + "/", timeout=20) as page:
             html = page.read().decode()
         assert "<title>Freehand</title>" in html
         for name in ("app.js", "app.css", "favicon.svg", "logo-on-light.svg", "logo-on-dark.svg"):
@@ -1253,9 +1257,10 @@ def test_a_server_on_another_address_answers_its_own_name_and_keeps_its_token(tm
         url = server.address(httpd, hub)
         assert url == f"http://[::1]:{httpd.server_address[1]}/?token={token}"
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
-        with opener.open(url, timeout=20) as page:
-            assert "<title>Freehand</title>" in page.read().decode()
+        opener.open(url, timeout=20).read()
         base = url.split("/?")[0]
+        with opener.open(base + "/", timeout=20) as page:
+            assert "<title>Freehand</title>" in page.read().decode()
         req = urllib.request.Request(base + "/api/state", headers={"Host": "evil.example"})
         with pytest.raises(urllib.error.HTTPError) as bad:
             opener.open(req, timeout=20)

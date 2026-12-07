@@ -812,9 +812,14 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/" and "token" in query:      # the address `freehand web` opened: keep the token, drop it
             ok = hmac.compare_digest(query["token"].encode(), self.hub.token.encode())
             ok = ok and f"http://{self.headers.get('Host', '')}" in self.own_origin()
+            if not ok:
+                self.reply(403, b"This link is not valid for the running server.\n", "text/plain; charset=utf-8")
+                return
+            # Not a redirect: when the link was followed from another site or app, a browser treats the redirect as
+            # cross-site too and leaves the SameSite=Strict cookie out. A refresh from this page is same-site.
             cookie = f"{self.cookie()}={self.hub.token}; HttpOnly; SameSite=Strict; Path=/"
-            self.reply(303 if ok else 403, b"" if ok else b"This link is not valid for the running server.\n",
-                       "text/plain; charset=utf-8", {"Location": "/", "Set-Cookie": cookie} if ok else None)
+            self.reply(200, b'<!doctype html><meta http-equiv="refresh" content="0; url=/">\n',
+                       "text/html; charset=utf-8", {"Set-Cookie": cookie})
             return
         if not self.allowed(changing=False):
             self.reply(403, b"Open Freehand with the address `freehand web` printed; this one carries no sign-in.\n",
