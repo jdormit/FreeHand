@@ -576,3 +576,27 @@ def test_models_of_other_connections_are_offered_and_picking_one_moves_the_sessi
         assert session.load_settings()["active_connection"] == "a"
     finally:
         srv.close()
+
+
+def test_commands_and_skills_are_offered_and_a_slash_command_is_expanded(peers, tmp_path):
+    skill = tmp_path / ".freehand" / "skills" / "tidy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: tidy\ndescription: Tidy the code\n---\nDo it.\n")
+    srv = FakeResponses([[say("Tidied.")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        offered = peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate")
+                             == "available_commands_update")["params"]["update"]["availableCommands"]
+        assert "tidy" not in {c["name"] for c in offered}          # an untrusted folder's skills are left out
+        peer.request("session/set_config_option", {"sessionId": sid, "configId": "trust", "value": "trusted"})
+        offered = updates(peer, "available_commands_update")[-1]["availableCommands"]
+        assert {"name": "tidy", "description": "Tidy the code"} in offered
+        assert all(set(c) == {"name", "description"} for c in offered)
+        assert peer.response(peer.prompt(sid, "/tidy src"))["result"]["stopReason"] == "end_turn"
+    finally:
+        srv.close()
+    sent = json.dumps(srv.requests[0]["input"])
+    assert json.dumps(f"Use the `tidy` skill: read {skill / 'SKILL.md'} first and follow it.\n\nsrc")[1:-1] in sent

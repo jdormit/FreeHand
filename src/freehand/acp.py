@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session, ui
+from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -150,8 +150,15 @@ class Conversation:
                 if self.status not in ("replied", "interrupted", "error"):
                     self.text("agent_message_chunk", event.get("summary", ""))
 
-    def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
+    def message(self, blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
+        """The prompt's text and images; `/name words` becomes the text that command or skill stands for."""
         text, images = content(blocks)
+        if text.lstrip().startswith("/"):
+            text = usercommands.expand(self.ctl.cwd, text, self.trusted()) or text
+        return text, images
+
+    def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
+        text, images = self.message(blocks)
         with self.lock:
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
@@ -217,7 +224,7 @@ class Conversation:
     def steer(self, blocks: Any, meta: Any) -> dict[str, Any]:
         """agent-shell's `_session/steering`: the text joins the running turn and the model reads it at its next
         step, as a message typed during a turn does in the terminal."""
-        text, images = content(blocks)
+        text, images = self.message(blocks)
         steering = meta.get("steering") if isinstance(meta, dict) else None
         idle = isinstance(steering, dict) and steering.get("idleBehavior") == "promptRequired"
         # The controller's lock first: its events reach event() holding it.
@@ -233,6 +240,15 @@ class Conversation:
     # ---- what the client can choose: model, reasoning effort, and trust until the first message ---------------- #
     def trusted(self) -> bool:
         return self.ctl.agent.cfg.get("project_instructions", True) is not False
+
+    def commands(self) -> list[dict[str, str]]:
+        return [{"name": c["name"], "description": c["description"] or c["name"]}
+                for c in usercommands.available(self.ctl.cwd, self.trusted())]
+
+    def announce(self) -> None:
+        """Sent once the session is open: the commands a `/` offers, and the models to choose from."""
+        self.update(sessionUpdate="available_commands_update", availableCommands=self.commands())
+        self.find_models()
 
     def config_options(self) -> list[dict[str, Any]]:
         cfg, pending = self.ctl.agent.cfg, self.ctl.pending
@@ -294,6 +310,8 @@ class Conversation:
         cfg["project_instructions"] = trusted
         session._atomic_write_json(path, cfg)
         self.ctl.agent.cfg["project_instructions"] = trusted
+        # the project's own commands and skills come and go with it
+        self.update(sessionUpdate="available_commands_update", availableCommands=self.commands())
 
     def find_models(self) -> None:
         """Listing models can be a network call, so it runs in the background; the client is told of changes."""
@@ -519,7 +537,7 @@ class Server:
         return cwd.resolve()
 
     def open(self, params: dict[str, Any], *, load: bool, then: list[Callable[[], None]]) -> dict[str, Any]:
-        """*then* receives what to do once the response is out: list the models to choose from."""
+        """*then* receives what to send once the response is out."""
         if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
             raise RpcError(-32001, "Too many open sessions; start another ACP connection.")
         cwd = self.folder(params)
@@ -566,7 +584,7 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        then.append(conv.find_models)
+        then.append(conv.announce)
         options = {"configOptions": conv.config_options()}
         return options if load else {"sessionId": directory.name, **options}
 

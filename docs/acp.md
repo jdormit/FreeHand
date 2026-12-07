@@ -94,6 +94,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   connections; picking another connection's model moves the session to it, as `/model` does in the terminal.
   **Reasoning effort** lists the efforts the model takes. A change made during a turn applies when the turn ends.
   **Trust this folder** is offered until the first prompt of a new session; see **Trust and permissions**.
+- `available_commands_update`: Freehand's commands, your command files and skills, sent when a session opens and
+  when its trust changes. A prompt starting with `/name` is expanded as in the terminal.
 - `_session/steering` (an extension, announced as `_meta.steering` by `initialize`, which agent-shell uses): the
   prompt joins the running turn and the model reads it at its next step. With no turn running the result is
   `promptRequired` when the request's `_meta.steering.idleBehavior` asks for that, and `failed` otherwise.
