@@ -995,16 +995,19 @@ def cmd_web(args: argparse.Namespace) -> int:
             return 1
         return 0
     try:
-        httpd, hub = server.make_server(Path.cwd(), args.port)
+        token = server.load_token(Path(args.token_file).expanduser()) if args.token_file else None
+        httpd, hub = server.make_server(Path.cwd(), args.port, args.host, token)
     except OSError as exc:
-        print(f"Could not listen on 127.0.0.1:{args.port} ({exc}).", file=sys.stderr)
+        print(f"Could not listen on {server.netloc(args.host, args.port)} ({exc}).", file=sys.stderr)
         return 1
     url = server.address(httpd, hub)
     if args.json:                                    # one line for the program that started us
         print(json.dumps({"url": url, "version": __version__}), flush=True)
     else:
+        local = args.host in ("127.0.0.1", "localhost", "::1")
+        reach = "this machine only" if local else f"anyone who can reach {args.host}"
         print(f"Freehand {__version__} is at {url}\n"
-              "It answers this machine only, and only someone with this address. Ctrl-C stops it.", flush=True)
+              f"It answers {reach}, and only someone with this address. Ctrl-C stops it.", flush=True)
         if not args.no_open:
             import webbrowser
             webbrowser.open(url)
@@ -1342,7 +1345,11 @@ def main(argv: list[str] | None = None) -> int:
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
-    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
+    p.add_argument("--port", type=int, default=0, help="port to listen on (default: any free one)")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="address to listen on, such as this machine's Tailscale IP (default 127.0.0.1)")
+    p.add_argument("--token-file", metavar="PATH",
+                   help="keep the sign-in token in this file, made on first use, so the address survives restarts")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
     p.add_argument("--background", action="store_true",
                    help="for the desktop app: use the server running in the background, or start one that outlives "

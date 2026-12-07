@@ -5,7 +5,7 @@ the same sessions the terminal interface uses (control.py runs them), with one s
 (server-sent events).
 
 Whoever can call this API can run commands as you, so three things keep it to the person who started it:
-- it listens on 127.0.0.1 only;
+- it listens on 127.0.0.1 only, unless started with --host (say, a Tailscale address) to reach it from elsewhere;
 - every request needs the token made at startup. The address `freehand web` opens carries it once; the page then
   holds it in a cookie that other sites cannot send (SameSite=Strict) or read (HttpOnly);
 - the Host header must be this server's own, so a foreign name that was pointed at 127.0.0.1 (DNS rebinding) is
@@ -24,6 +24,7 @@ import queue
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -234,13 +235,14 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, token: str | None = None) -> None:
         self.cwd = cwd.resolve()
-        self.token = secrets.token_urlsafe(24)
+        self.token = token or secrets.token_urlsafe(24)
         self.controllers: dict[str, Controller] = {}
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
+        self.host = "127.0.0.1"                       # the address it listens on (make_server)
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
@@ -746,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def own_origin(self) -> set[str]:
         port = self.server.server_address[1]
-        return {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        return {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://{netloc(self.hub.host, port)}"}
 
     def allowed(self, changing: bool) -> bool:
         if f"http://{self.headers.get('Host', '')}" not in self.own_origin():
@@ -1221,10 +1223,34 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
-def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
-    hub = Hub(cwd)
+def netloc(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def load_token(path: Path) -> str:
+    """The token kept in *path*, made there on first use, so a server that restarts keeps its signed-in pages."""
+    try:
+        token = path.read_text().strip()
+    except FileNotFoundError:
+        token = ""
+    if not token:
+        token = secrets.token_urlsafe(24)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token + "\n")
+    return token
+
+
+def make_server(cwd: Path, port: int = 0, host: str = "127.0.0.1",
+                token: str | None = None) -> tuple[ThreadingHTTPServer, Hub]:
+    hub = Hub(cwd, token)
+    hub.host = host
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server_class = ThreadingHTTPServer
+    if ":" in host:
+        server_class = type("FreehandServer6", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
+    httpd = server_class((host, port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
 
@@ -1241,4 +1267,4 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
 
 
 def address(httpd: ThreadingHTTPServer, hub: Hub) -> str:
-    return f"http://127.0.0.1:{httpd.server_address[1]}/?token={hub.token}"
+    return f"http://{netloc(hub.host, httpd.server_address[1])}/?token={hub.token}"

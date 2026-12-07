@@ -1238,3 +1238,28 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
+
+
+def test_a_server_on_another_address_answers_its_own_name_and_keeps_its_token(tmp_path):
+    token_file = tmp_path / "web-token"
+    token = server.load_token(token_file)
+    assert server.load_token(token_file) == token and token_file.stat().st_mode & 0o777 == 0o600
+    try:
+        httpd, hub = server.make_server(tmp_path, host="::1", token=token)
+    except OSError:
+        pytest.skip("no IPv6 loopback here")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        url = server.address(httpd, hub)
+        assert url == f"http://[::1]:{httpd.server_address[1]}/?token={token}"
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        with opener.open(url, timeout=20) as page:
+            assert "<title>Freehand</title>" in page.read().decode()
+        base = url.split("/?")[0]
+        req = urllib.request.Request(base + "/api/state", headers={"Host": "evil.example"})
+        with pytest.raises(urllib.error.HTTPError) as bad:
+            opener.open(req, timeout=20)
+        assert bad.value.code == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
