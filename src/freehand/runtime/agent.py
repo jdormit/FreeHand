@@ -231,7 +231,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
         "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
-        "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
+        "auth": "auto | chatgpt | api_key | google | claude | none: auto uses ChatGPT (`freehand login`) when there "
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
                 "access token from the Google Cloud sign-in (Vertex AI)",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
@@ -1126,10 +1126,14 @@ class Agent:
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        """The secret for the next call and which credential it is."""
+        mode = str(self.cfg.get("auth") or "auto")
+        if mode == "claude":
+            if not _providers.claude_endpoint(self.cfg):
+                raise _auth.NeedLogin(_providers.CLAUDE_ENDPOINT_ERROR)
+            return _auth.Store().claude_access_token(force_refresh), "claude"
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
-        mode = str(self.cfg.get("auth") or "auto")
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
         if plan_signs(self.cfg):
@@ -1311,7 +1315,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
+                if exc.status == 401 and kind in ("chatgpt", "google", "claude") and not refreshed:
                     refreshed = force_refresh = True
                     continue
                 if last.code in NON_RETRYABLE_CODES:

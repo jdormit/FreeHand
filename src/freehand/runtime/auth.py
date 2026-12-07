@@ -1,4 +1,4 @@
-"""Sign in with ChatGPT: OpenAI's documented self-serve flow for open-source, locally run apps.
+"""Local credentials and OAuth sign-in for ChatGPT and Claude subscriptions.
 
 Docs: developers.openai.com/siwc/token-sharing-open-source (sign-in, token-reference, errors-and-recovery).
 The first sign-in registers this app with `client_id=dynamic_agent_client`; OpenAI returns an issued client ID bound to
@@ -40,6 +40,11 @@ SCOPE = f"openid profile email offline_access resource.invoke {PLAN_SCOPE}"
 CALLBACK_PATH = "/auth/callback"
 DEFAULT_PORT = 1455
 USAGE_URL = "https://chatgpt.com/settings/usage"
+CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_CALLBACK = "https://platform.claude.com/oauth/code/callback"
+CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLAUDE_SCOPE = "user:profile user:inference user:sessions:claude_code"
+CLAUDE_NEED_LOGIN = "Not signed in with Claude. Run `freehand login claude`."
 REFRESH_MARGIN_S = 300           # refresh this close to expiry so no request starts with a token about to lapse
 # Refresh errors after which the token set is unusable: clear it and sign in again with the issued client ID.
 TERMINAL_REFRESH_ERRORS = {"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
@@ -155,6 +160,41 @@ class Store:
         acct = self.active()
         return bool(acct and acct.get("refresh_token") and acct.get("plan_usage"))
 
+    def has_claude_login(self) -> bool:
+        return bool(self.load().get("claude", {}).get("refresh_token"))
+
+    def clear_claude_login(self) -> bool:
+        with self._locked():
+            data = self.load()
+            if data.pop("claude", None) is None:
+                return False
+            self.save(data)
+            return True
+
+    def claude_access_token(self, force_refresh: bool = False) -> str:
+        acct = self.load().get("claude", {})
+        if not acct.get("refresh_token"):
+            raise NeedLogin(CLAUDE_NEED_LOGIN)
+        seen = acct.get("access_token")
+        if not force_refresh and _claude_fresh(acct):
+            return acct["access_token"]
+        with self._locked():
+            data = self.load()
+            acct = data.get("claude", {})
+            if not acct.get("refresh_token"):
+                raise NeedLogin(CLAUDE_NEED_LOGIN)
+            if _claude_fresh(acct) and (not force_refresh or acct["access_token"] != seen):
+                return acct["access_token"]
+            try:
+                record = _claude_exchange(grant_type="refresh_token", refresh_token=acct["refresh_token"])
+            except NeedLogin:
+                del data["claude"]
+                self.save(data)
+                raise
+            data["claude"] = record
+            self.save(data)
+            return record["access_token"]
+
     def api_keys(self) -> dict[str, str]:
         """API keys saved with `freehand login <provider>`, each under the name of the environment variable it
         stands in for (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...)."""
@@ -243,6 +283,74 @@ def _apply_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
                 scopes=scopes, plan_usage=PLAN_SCOPE in scopes, saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     if token.get("id_token"):
         acct["id_token"] = token["id_token"]
+
+
+def _claude_fresh(acct: dict[str, Any]) -> bool:
+    return bool(acct.get("access_token") and acct.get("expires_at", 0) - REFRESH_MARGIN_S > time.time())
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _claude_exchange(**fields: str) -> dict[str, Any]:
+    request = urllib.request.Request(CLAUDE_TOKEN_URL, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json"},
+        data=json.dumps({"client_id": CLAUDE_CLIENT_ID, **fields}).encode())
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=60) as response:
+            token = json.loads(response.read(65537))
+    except urllib.error.HTTPError as exc:
+        with exc:
+            code = error_code(exc.read(8192).decode("utf-8", "replace"))
+        terminal = exc.code == 401 or (isinstance(code, str) and code in TERMINAL_REFRESH_ERRORS)
+        if fields["grant_type"] == "refresh_token" and terminal:
+            raise NeedLogin(CLAUDE_NEED_LOGIN) from None
+        raise AuthError(f"Claude token exchange failed (HTTP {exc.code})") from None
+    except (OSError, ValueError) as exc:
+        raise AuthError(f"Claude token exchange failed ({type(exc).__name__})") from None
+    if isinstance(token, dict):
+        access, refresh, expiry = (token.get(k) for k in ("access_token", "refresh_token", "expires_in"))
+        if (isinstance(access, str) and access and isinstance(refresh, str) and refresh
+                and type(expiry) in (int, float) and 0 < expiry <= 365 * 86400):
+            return {"access_token": access, "refresh_token": refresh, "expires_at": time.time() + expiry}
+    raise AuthError("Claude returned an incomplete token response")
+
+
+def login_claude(store: Store, read_code: Callable[[], str], *,
+                 open_browser: Callable[[str], Any] | None = None, notify: Callable[[str], Any] = print) -> None:
+    verifier, state = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    params = {"code": "true", "client_id": CLAUDE_CLIENT_ID, "response_type": "code", "scope": CLAUDE_SCOPE,
+              "redirect_uri": CLAUDE_CALLBACK, "state": state, "code_challenge_method": "S256",
+              "code_challenge": b64url(hashlib.sha256(verifier.encode()).digest())}
+    url = "https://claude.ai/oauth/authorize?" + urllib.parse.urlencode(params)
+    notify(f"Sign in with Claude in your browser, then copy the authorization code:\n{url}")
+    if open_browser is not None:
+        open_browser(url)
+    raw = read_code().strip()
+    try:
+        callback = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise AuthError("Invalid Claude authorization code") from None
+    if callback.scheme:
+        query = urllib.parse.parse_qs(callback.query)
+    elif "#" in raw:
+        code, _, returned_state = raw.partition("#")
+        query = {"code": [code], "state": [returned_state]}
+    else:
+        query = urllib.parse.parse_qs(raw)
+    codes, states = query.get("code", []), query.get("state", [])
+    if len(codes) != 1 or not codes[0] or len(states) != 1:
+        raise AuthError("Paste the full Claude authorization code, including its state")
+    if not secrets.compare_digest(states[0].encode(), state.encode()):
+        raise AuthError("Claude sign-in state did not match; start sign-in again")
+    token = _claude_exchange(grant_type="authorization_code", code=codes[0], state=state,
+                             redirect_uri=CLAUDE_CALLBACK, code_verifier=verifier)
+    with store._locked():
+        data = store.load()
+        data["claude"] = token
+        store.save(data)
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -377,42 +485,44 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
     claims = check_id_token(token["id_token"], issued, nonce)
     if reauth and existing.get("subject") and claims["sub"] != existing["subject"]:
         raise AuthError("signed in as a different account; use `freehand login --new-account` to add it")
-    data = store.load()
-    acct = data["accounts"].get(claims["sub"]) or {}
-    first = not acct.get("client_id")
-    acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
-                client_id=issued, ext_agent_host_id=host_id)
-    _apply_token_response(acct, token)
-    data["accounts"][claims["sub"]] = acct
-    data["active"] = claims["sub"]
-    store.save(data)
+    with store._locked():
+        data = store.load()
+        acct = data["accounts"].get(claims["sub"]) or {}
+        first = not acct.get("client_id")
+        acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
+                    client_id=issued, ext_agent_host_id=host_id)
+        _apply_token_response(acct, token)
+        data["accounts"][claims["sub"]] = acct
+        data["active"] = claims["sub"]
+        store.save(data)
     return acct, first
 
 
 def logout(store: Store) -> bool:
     """Revoke the refresh token, then clear the tokens. Keeps the issued client ID and the host ID.
     Returns whether revocation was confirmed."""
-    data = store.load()
-    acct = data["accounts"].get(data["active"]) if data["active"] else None
-    if not acct or not acct.get("refresh_token"):
-        return True
-    revoked = False
-    for attempt in range(3):
-        try:
-            endpoint = get_json(f"{auth_base()}/.well-known/openid-configuration")["revocation_endpoint"]
-            post_form(endpoint, {"token": acct["refresh_token"], "token_type_hint": "refresh_token",
-                                 "client_id": acct["client_id"]})
-            revoked = True
-            break
-        except urllib.error.HTTPError as exc:
-            if exc.code < 500:
+    with store._locked():
+        data = store.load()
+        acct = data["accounts"].get(data["active"]) if data["active"] else None
+        if not acct or not acct.get("refresh_token"):
+            return True
+        revoked = False
+        for attempt in range(3):
+            try:
+                endpoint = get_json(f"{auth_base()}/.well-known/openid-configuration")["revocation_endpoint"]
+                post_form(endpoint, {"token": acct["refresh_token"], "token_type_hint": "refresh_token",
+                                     "client_id": acct["client_id"]})
+                revoked = True
                 break
-        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, KeyError):
-            pass
-        time.sleep(1.0 * (attempt + 1))
-    _clear_tokens(acct)
-    store.save(data)
-    return revoked
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500:
+                    break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, KeyError):
+                pass
+            time.sleep(1.0 * (attempt + 1))
+        _clear_tokens(acct)
+        store.save(data)
+        return revoked
 
 
 def list_models(token: str, api_base: str = RESOURCE, timeout: float = 5) -> list[dict[str, Any]]:

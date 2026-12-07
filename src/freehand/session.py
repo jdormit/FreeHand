@@ -26,6 +26,7 @@ from freehand.runtime import auth, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
+CLAUDE_MODEL_GUIDANCE = "Freehand does not list subscription models. Enter a Claude model ID directly."
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
                   providers.COPILOT: "auto"}
@@ -388,12 +389,16 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
+    mode = str(cfg.get("auth") or "auto")
+    if mode == "claude":
+        if not providers.claude_endpoint(cfg):
+            return providers.CLAUDE_ENDPOINT_ERROR
+        return None if auth.Store().has_claude_login() else auth.CLAUDE_NEED_LOGIN
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         if not copilot.available():
             return copilot.INSTALL
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
-    mode = str(cfg.get("auth") or "auto")
     env = str(cfg.get("api_key_env") or prov.api_key_env)
     if mode == "google":
         return auth.google_problem()
@@ -407,7 +412,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None
     if name == providers.ANTHROPIC:
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
-                "(Claude subscriptions cannot be used; Claude models need an API key.)")
+                "For a subscription, run `freehand login claude --default`.")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
     return ("Not signed in. One of these sets Freehand up:\n"
@@ -562,6 +567,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
                                  "request_extra", "service_tier")}
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
+    if config.get("auth") == "claude" and any(k in (overrides or {}) for k in ("api_base", "api_key_env")):
+        config["auth"] = "api_key"
     config.update(overrides or {})
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))

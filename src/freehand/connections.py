@@ -22,6 +22,8 @@ def config_of(settings: dict) -> dict:
 def label(config: dict) -> str:
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
+    if config.get("auth") == "claude":
+        return "Claude subscription"
     if config.get("gateway"):
         return "Gateway"
     name, base, env = identity(config)[:3]
@@ -96,6 +98,9 @@ def credential(config: dict) -> dict:
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
                 "ready": copilot.ready(), "saved": False}
     mode = config.get("auth") or "auto"
+    if mode == "claude":
+        ready = providers.claude_endpoint(config) and auth.Store().has_claude_login()
+        return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
         ready = auth.google_problem() is None
         return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
@@ -161,7 +166,7 @@ def validate(config: Any) -> dict:
     config = {k: deepcopy(v) for k, v in config.items() if v is not None}
     config.setdefault("provider", providers.RESPONSES)
     require(config.get("auth") != "none" or config["provider"] != providers.ANTHROPIC,
-            "Anthropic Messages currently requires an API key; use an API-key connection.")
+            "Anthropic Messages requires an API key or a Claude subscription sign-in.")
     if config["provider"] == providers.COPILOT:
         require(config.get("auth") in (None, "auto") and not config.get("gateway")
                 and not config.get("request_extra") and not config.get("max_output_tokens")
@@ -173,6 +178,8 @@ def validate(config: Any) -> dict:
         require(config["provider"] != providers.ANTHROPIC or providers.VERTEX.fullmatch(str(config.get("api_base"))),
                 "Claude on Vertex AI is reached at https://aiplatform.googleapis.com/v1/projects/<project>/locations/"
                 "<location>.")
+    if config.get("auth") == "claude":
+        require(providers.claude_endpoint(config), providers.CLAUDE_ENDPOINT_ERROR)
     if config.get("auth") == "chatgpt":
         require(config["provider"] == providers.RESPONSES and not config.get("gateway")
                 and (config.get("api_base") or "https://api.openai.com/v1").rstrip("/")

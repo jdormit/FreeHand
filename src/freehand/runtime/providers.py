@@ -1123,8 +1123,12 @@ NO_ADAPTIVE_THINKING = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-
 VERTEX = re.compile(r"(?P<root>https?://[^/]+/v1)/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/?")
 
 
+CLAUDE_ENDPOINT_ERROR = "Claude subscription sign-in requires Anthropic's official Messages endpoint."
+CLAUDE_BILLING = "x-anthropic-billing-header: cc_version=2.1.322; cc_entrypoint=freehand;"
+
+
 def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout: float = 300,
-                     google: bool = False) -> Any:
+                     google: bool = False, claude: bool = False) -> Any:
     """An SDK client. Loopback addresses (a local gateway, a test double) never go through a proxy: the SDK mounts the
     system proxy for every host, and unlike urllib it ignores the macOS proxy exception list, so 127.0.0.1 would be
     sent to the proxy. A mount of None is httpx's own "no proxy" rule (the same one NO_PROXY produces).
@@ -1134,6 +1138,12 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     the model in the path and the API version in the body."""
     import anthropic
     kwargs: dict[str, Any] = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout}
+    if claude:
+        if google or base_url.rstrip("/") != Anthropic.api_base:
+            raise ValueError(CLAUDE_ENDPOINT_ERROR)
+        # Do not forward the subscription token to a redirect target or use an API key from the environment.
+        return anthropic.Anthropic(auth_token=api_key,
+                                   http_client=anthropic.DefaultHttpxClient(follow_redirects=False), **kwargs)
     if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
         kwargs["http_client"] = anthropic.DefaultHttpxClient(
             mounts={"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None})
@@ -1145,6 +1155,11 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
     return anthropic.Anthropic(api_key=api_key, **kwargs)
+
+
+def claude_endpoint(cfg: dict[str, Any]) -> bool:
+    return (cfg.get("provider") == ANTHROPIC and not cfg.get("gateway")
+            and str(cfg.get("api_base") or Anthropic.api_base).rstrip("/") == Anthropic.api_base)
 
 
 class Anthropic:
@@ -1418,9 +1433,12 @@ class Anthropic:
         if not token:
             raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
                                                              f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
-        client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
-                                  timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google")
+        base = str(agent.cfg.get("api_base") or self.api_base)
+        client = anthropic_client(token, base, timeout=response_timeout(agent),
+                                  google=agent.cfg.get("auth") == "google", claude=kind == "claude")
         params = self.params(agent)
+        if kind == "claude":
+            params["system"] = [{"type": "text", "text": text} for text in (CLAUDE_BILLING, agent.prompt)]
         points = self.cache_points(agent.request_ends, params["messages"])
         agent.sending(params, "messages", points)  # the SDK's own serialization may differ from json.dumps(params)
         wire = {**params, "messages": mark_cache_points(params["messages"], points)} if points else params

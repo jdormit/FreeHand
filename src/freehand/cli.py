@@ -109,7 +109,8 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     from freehand import session
     store = auth.Store()
     from freehand.runtime import copilot
-    others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = (store.has_login() or store.has_claude_login() or copilot.ready()
+              or any(providers.api_key(v[2]) for v in KEY_SERVICES.values()))
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
@@ -247,7 +248,33 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def login_claude(args: argparse.Namespace) -> int:
+    import getpass
+    import webbrowser
+
+    def read_code() -> str:
+        if sys.stdin.isatty():
+            return getpass.getpass("Paste the authorization code: ")
+        return sys.stdin.readline()
+
+    try:
+        auth.login_claude(auth.Store(), read_code, open_browser=None if args.no_browser else webbrowser.open,
+                          notify=lambda message: print(message, flush=True))
+    except (auth.AuthError, EOFError, KeyboardInterrupt) as exc:
+        print(f"Claude sign-in failed: {exc or 'sign-in canceled'}", file=sys.stderr)
+        return 1
+    print("Signed in with Claude. Requests use your Claude subscription.")
+    if args.default:
+        from freehand import session
+        session.set_default_provider(providers.ANTHROPIC, {"auth": "claude"})
+    else:
+        print("Use `freehand --claude-subscription`, or sign in with --default for new sessions.")
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
+    if args.service == "claude" and not args.key_env:
+        return login_claude(args)
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
@@ -282,6 +309,9 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def cmd_logout(args: argparse.Namespace) -> int:
+    if args.service == "claude" and not args.key_env:
+        print("Signed out of Claude locally." if auth.Store().clear_claude_login() else "Not signed in with Claude.")
+        return 0
     if args.service == "copilot" and not args.key_env:
         from freehand.runtime import copilot
         try:
@@ -329,6 +359,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"Access token: {'valid for %d min' % (left // 60) if left > 0 else 'expired'} (refreshed automatically)")
     else:
         print("Not signed in with ChatGPT (`freehand login`).")
+    claude_ready = store.has_claude_login()
+    if claude_ready:
+        print("Signed in with Claude (access token is refreshed automatically).")
     saved = store.api_keys()
     names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
@@ -344,7 +377,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if signed_in or claude_ready or found or copilot_ready else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -379,6 +412,10 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
+    if not gw and mine and settings.get("auth") == "claude":
+        problem = session.credentials_problem(settings)
+        print(problem or session.CLAUDE_MODEL_GUIDANCE, file=sys.stderr)
+        return 1
     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
     env = str((gw or {}).get("api_key_env") or (mine and settings.get("api_key_env")) or prov.api_key_env)
     if not base:
@@ -502,10 +539,15 @@ def cmd_check(args: argparse.Namespace) -> int:
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
                 listed = result["models"]
+            elif cfg.get("auth") == "claude":
+                listed = []
             else:
                 listed = sess.refresh_models(key or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
-            report(bool(slugs), f"{len(slugs)} models listed (sample: {', '.join(slugs[:6]) or 'none'})")
+            if cfg.get("auth") == "claude":
+                print(f"  · {sess.CLAUDE_MODEL_GUIDANCE}")
+            else:
+                report(bool(slugs), f"{len(slugs)} models listed (sample: {', '.join(slugs[:6]) or 'none'})")
         except Exception as exc:  # noqa: BLE001
             print(f"  · model list skipped ({exc})")
         model = str(cfg.get("model") or (slugs[0] if slugs else ""))
@@ -1212,13 +1254,14 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--claude-subscription", action="store_true",
+                        help="use the Claude subscription saved by `freehand login claude` for this session")
     sub = parser.add_subparsers(dest="command")
-    p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
-                                     "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+    p = sub.add_parser("login", help="sign in with ChatGPT, Claude or Copilot, or save an API key")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "claude", "copilot", *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
-                   help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
-                        "vertex and vertex-claude use the Google Cloud sign-in")
+                   help="chatgpt (the default) and claude sign in through the browser; openai and anthropic save "
+                        "an API key; vertex and vertex-claude use the Google Cloud sign-in")
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
@@ -1230,8 +1273,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
     p.set_defaults(func=cmd_login)
-    p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
+    p = sub.add_parser("logout", help="sign out or remove a saved API key")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "claude", "copilot", *KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
@@ -1338,6 +1381,13 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
+    if args.claude_subscription:
+        if args.provider not in (None, providers.ANTHROPIC) or args.api_base or args.api_key_env:
+            print("--claude-subscription uses Anthropic directly and cannot be combined with a custom API or key.",
+                  file=sys.stderr)
+            return 2
+        overrides.update(provider=providers.ANTHROPIC, auth="claude", api_base=providers.Anthropic.api_base,
+                         api_key_env=providers.Anthropic.api_key_env)
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

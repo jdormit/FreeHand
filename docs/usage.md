@@ -39,18 +39,23 @@ list back at any time.
 | Provider | Flag | Credentials |
 |---|---|---|
 | OpenAI Responses (default) | none | `freehand login` (ChatGPT plan), `freehand login openai` or `OPENAI_API_KEY` |
-| Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
+| Anthropic Messages (API key) | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
+| Anthropic Messages (Claude subscription, experimental) | `--claude-subscription` | `freehand login claude` |
 | OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
 
-Claude subscriptions cannot be used; Claude models need an API key.
+To use a Claude subscription, run `freehand login claude` and paste the authorization code from the browser into
+Freehand. Add `--default` to make it the connection for new sessions, or pass `--claude-subscription` for one
+session. The integration is unofficial and uses Anthropic's own endpoint, not a gateway. `freehand logout claude`
+removes the local sign-in without affecting your API keys.
 
 Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. Freehand leaves the decisions to the
 model; with lower-tier models (GPT-6 Sol, Claude Sonnet 5.5, DeepSeek V4.1 Flash) the paper found each model's
 first-party harness scoring higher.
 
 `"provider": "anthropic"` in `~/.freehand/config.json` makes a provider the default, and so does
-`freehand login anthropic --default`. The first credential you add decides it by itself. A saved key is kept in
-`~/.freehand/auth.json`, which only your account can read; a key in the environment is passed on to commands.
+`freehand login anthropic --default`. Saving an API key also selects its provider if you have no other credentials.
+A saved key is kept in `~/.freehand/auth.json`, which only your account can read; a key in the environment is passed
+on to commands.
 Every setting is in [config.md](config.md).
 
 ## In a session

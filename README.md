@@ -183,7 +183,8 @@ run the benchmarks with Freehand.
 | Provider | How to sign in |
 |---|---|
 | OpenAI (default) | `freehand login`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key |
-| Anthropic | `freehand login anthropic`, then `freehand --provider anthropic` |
+| Anthropic (API key) | `freehand login anthropic`, then `freehand --provider anthropic` |
+| Claude subscription (experimental) | `freehand login claude`, then `freehand --claude-subscription` |
 | GitHub Copilot (experimental) | [Install the optional SDK](docs/copilot.md), then `freehand login copilot` |
 | Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |
 | Azure OpenAI, Claude in Microsoft Foundry | `freehand login azure` or `freehand login azure-claude`, with an API key, the resource and the deployment |

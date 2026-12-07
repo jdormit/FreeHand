@@ -242,7 +242,7 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         # and Claude is not three
         return urlparse_host(base)
     if provider == "anthropic":
-        return "Anthropic API"
+        return "Claude subscription" if cfg.get("auth") == "claude" else "Anthropic API"
     if provider == "openai-chat":
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
@@ -262,6 +262,8 @@ def plan_text(agent: Agent) -> str:
     own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
     if provider == "anthropic":
+        if agent.cfg.get("auth") == "claude":
+            return session.credentials_problem(agent.cfg) or "Using Claude subscription"
         key = key_text(env)
         return f"Anthropic API{via} · {key}" if key else "Anthropic API · no key: freehand login anthropic"
     if provider == providers.COPILOT:
@@ -3087,6 +3089,8 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         result = copilot.invoke("models")
         copilot.remember(result["status"])
         return [m["slug"] for m in result["models"]]
+    if cfg.get("auth") == "claude":
+        raise connections.DiscoveryGuidance(session.credentials_problem(cfg) or session.CLAUDE_MODEL_GUIDANCE)
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
         return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
