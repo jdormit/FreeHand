@@ -4275,9 +4275,28 @@ function prefetchModels() {
 
 const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
 
-const rememberModel = (picked) => {
-  const recent = recall("freehand.recentModels", []).filter((n) => n !== picked);
-  keep("freehand.recentModels", [picked, ...recent].slice(0, 8));
+// Recent and favorite models are kept per connection: one model ID on two services is two different choices.
+// The lists kept before, one for every connection, are what a connection shows until its own list is first
+// written, so nothing starred disappears; from then on each connection's lists are its own.
+const MODEL_LISTS = { recent: ["freehand.recentByConnection", "freehand.recentModels"],
+                      favorites: ["freehand.favoritesByConnection", "freehand.favoriteModels"] };
+const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const modelLists = (kind) => {
+  const all = recall(MODEL_LISTS[kind][0], {});
+  return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+};
+const modelList = (kind, connection = pickerConnection()) => {
+  const own = modelLists(kind)[connection];
+  const names = Array.isArray(own) ? own : recall(MODEL_LISTS[kind][1], []);
+  return Array.isArray(names) ? names.filter((name) => typeof name === "string") : [];
+};
+const keepModelList = (kind, connection, names) => {
+  keep(MODEL_LISTS[kind][0], { ...modelLists(kind), [connection]: names });
+};
+
+const rememberModel = (picked, connection = pickerConnection()) => {
+  const recent = modelList("recent", connection).filter((n) => n !== picked);
+  keepModelList("recent", connection, [picked, ...recent].slice(0, 8));
 };
 
 const chooseModel = guard(async (picked) => {
@@ -4319,7 +4338,7 @@ const chooseConnectionModel = guard(async (connection, model) => {
   closeMenus();
   const data = await loadOverview();                // the new default's models and scope, before the pick is set
   chooseNext("model", model, data.models_scope);    // the pick's own answer: a newer reload cannot take it away
-  rememberModel(model);
+  rememberModel(model, connection.id);
   toast(hasDefault ? `New conversations will use ${connection.name} with ${model}`
     : `Saved ${model} as ${connection.name}'s default; new conversations will use ${connection.name}`);
   input.focus();
@@ -4378,18 +4397,27 @@ function pickModelAndEffort() {
   groups.id = "model-groups";
   let shown = [], at = -1, lastQuery = null, seq = 0;
   let groupOrder = [];                                // the other saved connections, in the overview's order
+  let mainName = "";                                  // the default connection's name, once groups are shown
   const groupData = new Map();                        // connection id -> what its group shows, once it answered
   // a star on each model, as bookmarks have it: on the row under the pointer, and kept in sight once starred.
   // From the keyboard, Mod-D stars the highlighted one.
-  const favorites = new Set(recall("freehand.favoriteModels", []));
+  // Each connection has its own stars: a group row's are that connection's, the list above the one it runs on.
+  const starredOn = (connection) => new Set(modelList("favorites", connection?.id ?? pickerConnection()));
   const toggleFavorite = (name, connection = null) => {
+    const id = connection?.id ?? pickerConnection(), favorites = starredOn(connection);
     if (favorites.has(name)) favorites.delete(name); else favorites.add(name);
-    keep("freehand.favoriteModels", [...favorites]);
+    keepModelList("favorites", id, [...favorites]);
     draw();
     // back to the row that was clicked, not to another connection's row that lists the same model id
     at = shown.findIndex((row) => row.name === name && row.connection === connection);
     mark();
     search.focus();
+  };
+  // A connection's models with its favorites first, then the ones it used last, then the rest in listed order.
+  const ordered = (connection, available) => {
+    const favorites = [...starredOn(connection)].filter((name) => available.has(name));
+    const recent = modelList("recent", connection?.id ?? pickerConnection()).filter((name) => available.has(name));
+    return [...new Set([...favorites, ...recent, ...available])];
   };
   const mark = () => {
     const buttons = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")];
@@ -4419,7 +4447,7 @@ function pickModelAndEffort() {
     if (source) button.append(el("span", "source", source));
     button.title = name;
     if (listed) {                                     // a name only typed is not one to keep
-      const starred = favorites.has(name);
+      const starred = starredOn(connection).has(name);
       const star = el("span", starred ? "star on" : "star");
       star.title = `${starred ? "Remove from favorites" : "Add to favorites"} (${MOD}D)`;
       star.append(icon("star"));
@@ -4449,18 +4477,25 @@ function pickModelAndEffort() {
     const available = new Set(view.models || []);
     // Where discovery is unavailable, the configured model and explicitly typed names still work, not global history.
     if (view.models && !view.models.length && now) available.add(now);
-    const recent = recall("freehand.recentModels", []).filter((name) => available.has(name));
-    const starred = [...favorites].filter((name) => available.has(name));
+    const favorites = starredOn(null);
+    const recent = modelList("recent").filter((name) => available.has(name));
+    // With other connections' groups below, this list is one more group: named for its connection and ordered
+    // like the others, as Favorites/Recent/All models headings would read as every connection's.
+    const grouped = groupOrder.length > 0;
+    if (grouped) {
+      const heading = el("h3", "model-heading");
+      heading.append(mainName, " · ", el("span", "", "Default"));
+      list.append(heading);
+    }
     if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
-    shown = [...new Set([...starred, ...recent, ...available])].filter(matches)
-      .map((name) => ({ name, connection: null }));
+    shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
     if (typed && !shown.length) shown.push({ name: typed, connection: null });
     // A deliberate custom ID, never an advertised service model, still applies to the default connection.
     let section = "";
     shown.forEach((row, i) => {
       const name = row.name, listed = available.has(name);
       const group = listed && favorites.has(name) ? "Favorites" : recent.includes(name) ? "Recent" : "All models";
-      if (group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
+      if (!grouped && group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
       list.append(modelRow(name, listed, null, i));
     });
     if (view.models && !view.models.length && !typed) {
@@ -4487,7 +4522,7 @@ function pickModelAndEffort() {
       } else {
         const listed = new Set(data.models);
         if (!listed.size && data.current) listed.add(data.current);
-        group.append(...[...listed].filter(matches).map((name) => {
+        group.append(...ordered(connection, listed).filter(matches).map((name) => {
           const index = shown.length;
           shown.push({ name, connection });
           return modelRow(name, listed.has(name), connection, index);
@@ -4615,9 +4650,10 @@ function pickModelAndEffort() {
       // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
       // "current" profile included); only the one the list above is for is left out: an open conversation's own
       // connection, else the default.
-      const mine = view.session ? view.state?.connection_id : overview.active;
+      const mine = view.session ? view.state?.connection : overview.active;
       const others = (overview.items || []).filter((item) => item.id !== mine);
       if (!others.length) return;                     // one connection: the panel is exactly as before
+      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
       groupOrder = others;
       others.forEach((connection) => {
         // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists
@@ -4958,7 +4994,7 @@ function confirmRewind(id, n) {
     files.type = "checkbox";
     files.name = "revert-files";
     files.checked = true;
-    let desiredFiles = true, loading = true;
+    let desiredFiles = true, loading = true, conflicts = 0;
     label.append(files, el("span", "", "Revert file changes"));
     const listing = el("div", "rewind-files");
     const status = el("p", "rewind-status", "Loading changes…");
@@ -4978,7 +5014,9 @@ function confirmRewind(id, n) {
     const active = () => box.open && form.isConnected && view.session === id;
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (!confirm.disabled && active()) done(files.checked && !files.disabled ? "both" : "conversation");
+      const revert = files.checked && !files.disabled;
+      if (confirm.disabled || !active()) return;
+      done({ what: revert ? "both" : "conversation", force: revert && conflicts > 0 });
     });
     box.onkeydown = (event) => {
       if (event.key === "Enter" && event.target === box && !composing(event)) {
@@ -4986,10 +5024,17 @@ function confirmRewind(id, n) {
         if (!confirm.disabled) form.requestSubmit();
       }
     };
+    // Overwriting someone else's change to the same lines is a separate, named choice.
+    const relabel = () => {
+      confirm.firstChild.textContent = conflicts && files.checked && !files.disabled ? "Revert anyway" : "Confirm";
+      confirm.classList.toggle("danger", Boolean(conflicts && files.checked && !files.disabled));
+    };
+    relabel();
     files.addEventListener("change", () => {
       desiredFiles = files.checked;
       listing.classList.toggle("not-restoring", !files.checked);
       confirm.disabled = loading && desiredFiles;
+      relabel();
     });
     const load = async () => {
       status.textContent = "Loading changes…";
@@ -5009,6 +5054,8 @@ function confirmRewind(id, n) {
           const name = el("span", "file-name", file.path);
           name.title = file.path;
           row.append(mark, name);
+          if (file.conflict) row.append(el("span", "rewind-conflict", "Overwrites your changes"));
+          else if (file.kept) row.append(el("span", "rewind-kept", "Keeps your changes"));
           if (file.status === "A") row.append(el("span", "removed", "Delete"));
           else if (file.status === "D") row.append(el("span", "added", "Restore"));
           else if (file.binary) row.append(el("span", "", "Restore"));
@@ -5018,7 +5065,12 @@ function confirmRewind(id, n) {
         files.disabled = Boolean(data.off) || !data.files.length;
         files.checked = desiredFiles && !files.disabled;
         listing.classList.toggle("not-restoring", !files.checked);
-        status.textContent = data.off || (data.partial
+        conflicts = data.files.filter((file) => file.conflict).length;
+        relabel();
+        status.textContent = data.off || (conflicts
+          ? `${plural(conflicts, "file")} also changed after the agent edited ${conflicts > 1 ? "them" : "it"}, in the `
+            + "same places. Reverting replaces those changes; you can put them back afterwards."
+          : data.partial
           ? "Some file changes may not be listed. Files are checked again when you confirm."
           : data.files.length ? (data.legacy ? "Files are checked again when you confirm." : "")
             : "No file changes to revert.");
@@ -5071,9 +5123,9 @@ const rewind = guard(async (n, text) => {
     return;
   }
   notice("");
-  const what = await confirmRewind(id, n);
-  if (!what || !current()) return;
-  const done = await api(`/api/sessions/${id}/rewind`, { n, what });
+  const choice = await confirmRewind(id, n);
+  if (!choice || !current()) return;
+  const done = await api(`/api/sessions/${id}/rewind`, { n, what: choice.what, force: choice.force });
   if (!current()) return;
   if (done.conversation) drawHistory(done.history);
   setState(done.state);
@@ -5081,10 +5133,25 @@ const rewind = guard(async (n, text) => {
   if (done.pictures && done.pictures.length) await attachStored(done.pictures);   // its images, back with it
   if (!current()) return;
   keepDraft();
-  toast(done.conversation ? "rewound" : `${plural(done.files, "file")} restored`);
+  const overwritten = done.overwritten || [];
+  toast(overwritten.length ? `rewound; your changes to ${plural(overwritten.length, "file")} were replaced`
+    : done.conversation ? "rewound" : `${plural(done.files, "file")} restored`,
+  overwritten.length ? ["Put them back", putBack(id)] : null);
   refreshChanged();
   loadOverview().catch(() => {});
 }, true);
+
+// What a forced rewind replaced, back as the person had it.
+function putBack(id) {
+  return async () => {
+    try {
+      const done = await api(`/api/sessions/${id}/put-back`, {});
+      if (view.session === id) setState(done.state);
+      toast(`${plural(done.files.length, "file")} put back`);
+      refreshChanged();
+    } catch (error) { toast(error.message); }
+  };
+}
 
 // "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
 // message's images. Not sent, the words and images go to the input.

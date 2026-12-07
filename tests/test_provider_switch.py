@@ -195,7 +195,7 @@ def test_a_connection_picked_while_a_turn_runs_applies_when_it_ends(client):
     assert c.apply_pending() is None
     assert (c.agent.cfg["connection_id"], c.agent.cfg["provider"], c.agent.cfg["api_base"]) == (
         b, "openai-chat", "https://b.example/v1")
-    assert c.state()["connection_id"] == b and session.load_settings()["active_connection"] == a
+    assert c.state()["connection"] == b and session.load_settings()["active_connection"] == a
 
 
 # ---- resuming with --provider moves the session instead of ignoring the flag ---------------------------------- #
