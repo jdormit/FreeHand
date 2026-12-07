@@ -369,7 +369,14 @@ class Conversation:
         finally:
             self.cancel_done.set()
 
-    def replay(self) -> None:
+    def replay(self, write: Callable[[dict], None]) -> None:
+        live, self.write = self.write, write
+        try:
+            self.send_history()
+        finally:
+            self.write = live
+
+    def send_history(self) -> None:
         for event in control.history(self.ctl.dir):
             kind = event["type"]
             if kind in ("user", "assistant", "thought"):
@@ -397,8 +404,10 @@ class Conversation:
 
 
 class Server:
-    def __init__(self, write: Callable[[dict], None], overrides: dict[str, Any] | None = None):
+    def __init__(self, write: Callable[[dict], None], overrides: dict[str, Any] | None = None,
+                 paced: Callable[[dict], None] | None = None):
         self.write, self.overrides = write, overrides or {}
+        self.paced = paced or write                     # waits for room: a replay can outrun the output queue
         self.initialized = False
         self.sessions: dict[str, Conversation] = {}
         self.pending: set[Any] = set()
@@ -632,7 +641,7 @@ class Server:
                                    + "\n</context>")
             conv = Conversation(ctl, broker, self.write)
             if load and replay:
-                conv.replay()
+                conv.replay(self.paced)
             self.sessions[directory.name] = conv
         except Exception:
             if "ctl" in locals():
@@ -672,6 +681,16 @@ class Stdio:
         except queue.Full:
             self.stopped.set()
 
+    def send_paced(self, msg: dict[str, Any]) -> None:
+        """Waits while the queue is full; the writer's deadline still stops a client that has stopped reading."""
+        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        while not self.stopped.is_set():
+            try:
+                self.queue.put(data, timeout=.1)
+                return
+            except queue.Full:
+                continue
+
     def write(self) -> None:
         fd = sys.stdout.fileno()
         os.set_blocking(fd, False)
@@ -699,7 +718,7 @@ class Stdio:
 
 def run(overrides: dict[str, Any] | None = None) -> int:
     wire = Stdio()
-    server = Server(wire.send, overrides)
+    server = Server(wire.send, overrides, paced=wire.send_paced)
     buffer = b""
     previous = signal.getsignal(signal.SIGTERM)
 

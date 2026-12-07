@@ -153,6 +153,26 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         srv.close()
 
 
+def test_a_long_session_is_replayed_in_full(peers, tmp_path):
+    # more updates than the output queue holds, all sent before the load's response
+    calls = [call("bash", k, command="true") for k in range(100)]
+    srv = FakeResponses([calls, [say("Done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "run many"))["result"] == {"stopReason": "end_turn"}
+        peer.close()
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert len(updates(resumed, "tool_call")) == len(updates(resumed, "tool_call_update")) == 100
+        assert resumed.request("session/list", {})["sessions"]
+    finally:
+        srv.close()
+
+
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
