@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import datetime
 import json
 import os
 import queue
@@ -25,6 +26,7 @@ TRUST = "trust"
 # The value of a model another saved connection serves: picking it moves the session to that connection.
 OTHER_CONNECTION = "freehand-connection:"
 DEFERRED = object()     # a request answered later, from another thread
+LIST_PAGE = 100
 
 
 class RpcError(Exception):
@@ -493,7 +495,9 @@ class Server:
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
-                                          "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": [],
+                                          "mcpCapabilities": {"http": True, "sse": False},
+                                          "sessionCapabilities": {"list": {}, "resume": {}, "close": {}}},
+                    "authMethods": [],
                     # not ACP itself: a prompt sent into the running turn (agent-shell's `_session/steering`)
                     "_meta": {"steering": {"supported": True}}}
         if not self.initialized:
@@ -507,12 +511,15 @@ class Server:
                 self.finish(rid, reply or {}, then[0] if then else None)
             threading.Thread(target=ask, name="freehand-acp-trust", daemon=True).start()
             return DEFERRED
-        if method in ("session/new", "session/load"):
+        if method in ("session/new", "session/load", "session/resume"):
             then = []
-            result = self.open(params, load=method == "session/load", then=then)
+            result = self.open(params, load=method != "session/new", replay=method == "session/load", then=then)
             self.then = then[0]
             return result
-        if method not in ("session/prompt", "session/cancel", "session/set_config_option", "_session/steering"):
+        if method == "session/list":
+            return self.list(params)
+        if method not in ("session/prompt", "session/cancel", "session/set_config_option", "_session/steering",
+                          "session/close"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -520,6 +527,9 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/close":
+            self.sessions.pop(sid, None)
+            conv.close()
         elif method == "session/set_config_option":
             return {"configOptions": conv.set_option(params.get("configId"), params.get("value"))}
         elif method == "_session/steering":
@@ -536,7 +546,34 @@ class Server:
             raise RpcError(-32602, "cwd must be an existing absolute directory.")
         return cwd.resolve()
 
-    def open(self, params: dict[str, Any], *, load: bool, then: list[Callable[[], None]]) -> dict[str, Any]:
+    @staticmethod
+    def list(params: dict[str, Any]) -> dict[str, Any]:
+        """Saved sessions, the most recently used first; in *cwd* only when it is given."""
+        cwd = params.get("cwd")
+        if cwd is not None:
+            cwd = str(Server.folder(params))
+        found = [x for x in session.all_sessions()
+                 if cwd is None or (x.get("cwd") and str(Path(x["cwd"]).resolve()) == cwd)]
+        cursor = params.get("cursor") or "0"
+        if not isinstance(cursor, str) or not cursor.isdigit() or int(cursor) > len(found):
+            raise RpcError(-32602, "Invalid cursor.")
+        start = int(cursor)
+        listed = []
+        for x in found[start:start + LIST_PAGE]:
+            entry = {"sessionId": x["id"], "cwd": x.get("cwd") or ""}
+            if x.get("title"):
+                entry["title"] = x["title"]
+            with contextlib.suppress(TypeError, ValueError, OverflowError, OSError):
+                entry["updatedAt"] = datetime.datetime.fromtimestamp(float(x["asked"]),
+                                                                     datetime.timezone.utc).isoformat()
+            listed.append(entry)
+        result: dict[str, Any] = {"sessions": listed}
+        if start + LIST_PAGE < len(found):
+            result["nextCursor"] = str(start + LIST_PAGE)
+        return result
+
+    def open(self, params: dict[str, Any], *, load: bool, then: list[Callable[[], None]],
+             replay: bool = True) -> dict[str, Any]:
         """*then* receives what to send once the response is out."""
         if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
             raise RpcError(-32001, "Too many open sessions; start another ACP connection.")
@@ -575,7 +612,7 @@ class Server:
                                    + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
                                    + "\n</context>")
             conv = Conversation(ctl, broker, self.write)
-            if load:
+            if load and replay:
                 conv.replay()
             self.sessions[directory.name] = conv
         except Exception:

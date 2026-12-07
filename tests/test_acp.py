@@ -600,3 +600,34 @@ def test_commands_and_skills_are_offered_and_a_slash_command_is_expanded(peers, 
         srv.close()
     sent = json.dumps(srv.requests[0]["input"])
     assert json.dumps(f"Use the `tidy` skill: read {skill / 'SKILL.md'} first and follow it.\n\nsrc")[1:-1] in sent
+
+
+def test_sessions_are_listed_resumed_without_replay_and_closed(peers, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    srv = FakeResponses([[say("one")], [say("two")], [say("three")]])
+    configure(srv)
+    try:
+        peer = peers()
+        caps = peer.initialize()["agentCapabilities"]["sessionCapabilities"]
+        assert set(caps) == {"list", "resume", "close"}
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "first"))["result"]["stopReason"] == "end_turn"
+        elsewhere = peer.new(other)
+        assert peer.response(peer.prompt(elsewhere, "second"))["result"]["stopReason"] == "end_turn"
+        listed = peer.request("session/list", {"cwd": str(tmp_path)})["sessions"]
+        assert [x["sessionId"] for x in listed] == [sid] and listed[0]["updatedAt"]
+        assert {x["sessionId"] for x in peer.request("session/list", {})["sessions"]} >= {sid, elsewhere}
+        assert peer.response(peer.send("session/list", {"cursor": "nope"}))["error"]["code"] == -32602
+        assert peer.request("session/close", {"sessionId": sid}) == {}
+        gone = peer.response(peer.prompt(sid, "closed"))
+        assert gone["error"]["code"] == -32602
+        before = len(peer.seen)
+        result = peer.request("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert "configOptions" in result
+        assert not any(m.get("params", {}).get("update", {}).get("sessionUpdate") == "user_message_chunk"
+                       for m in peer.seen[before:])
+        assert peer.response(peer.prompt(sid, "again"))["result"]["stopReason"] == "end_turn"
+        assert "first" in json.dumps(srv.requests[2]["input"])
+    finally:
+        srv.close()

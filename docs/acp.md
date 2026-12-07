@@ -89,6 +89,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/resume`: like `session/load`, without replaying the history.
+- `session/list`: saved sessions, the most recently used first, 100 at a time (`nextCursor`); only those in `cwd`
+  when it is given.
+- `session/close`: cancels the session's prompts and releases it, as closing the connection does for all of them.
 - `session/set_config_option`: the session's options, returned by `session/new` and `session/load` and updated with
   `config_option_update`. **Model** lists the models of the session's connection and of your other saved
   connections; picking another connection's model moves the session to it, as `/model` does in the terminal.
@@ -110,9 +114,9 @@ it and then runs as its own turn, with its own response; `session/cancel` also c
 process owns each session's client MCP binding at a time. Closing the connection cancels active turns and releases its
 MCP resources; saved history remains on disk.
 
-There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
-permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
-returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
+There is no fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
+permission-request mechanism. Commands run locally via Freehand's existing bash tool. `session/list` and
+`freehand sessions --all` list the saved session IDs.
 
 ## Session MCP
 
