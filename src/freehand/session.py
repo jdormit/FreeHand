@@ -61,6 +61,7 @@ RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
+LOCAL_FILES = ("AGENTS.local.md", "CLAUDE.local.md")  # untracked personal additions, read after the shared file
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
 SERVICES: dict[str, dict[str, Any]] = {
@@ -1032,16 +1033,18 @@ def set_trust(cwd: Path, trusted: bool) -> None:
 
 
 def project_files(cwd: Path) -> list[Path]:
-    """AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first."""
+    """AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first, each followed by the
+    directory's AGENTS.local.md (or CLAUDE.local.md)."""
     cwd = cwd.resolve()
     root = git_root(cwd) or cwd
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
     found = []
     for d in reversed(dirs):
-        for name in PROJECT_FILES:
-            if (d / name).is_file():
-                found.append(d / name)
-                break
+        for names in (PROJECT_FILES, LOCAL_FILES):
+            for name in names:
+                if (d / name).is_file():
+                    found.append(d / name)
+                    break
     return found
 
 

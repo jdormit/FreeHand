@@ -128,7 +128,8 @@ A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify
 
 The first message of a session carries the environment (cwd, OS, shell, date, git root), your own
 `~/.freehand/AGENTS.md` if you keep one, every `AGENTS.md` from the repository root down to the current directory
-(`CLAUDE.md` where a directory has no `AGENTS.md`), and one line per skill. The system prompt is
+(`CLAUDE.md` where a directory has no `AGENTS.md`), each followed by that directory's `AGENTS.local.md` (or
+`CLAUDE.local.md`) if there is one, and one line per skill. The system prompt is
 [`src/freehand/prompt.md`](../src/freehand/prompt.md): seven lines.
 
 ## Skills

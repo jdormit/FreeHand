@@ -192,12 +192,18 @@ def test_project_instructions_from_repo_root_down_to_cwd(tmp_path):
     (repo / "pkg" / "CLAUDE.md").write_text("pkg rules")
     (sub / "AGENTS.md").write_text("mod rules")
     (sub / "CLAUDE.md").write_text("ignored: AGENTS.md wins in the same directory")
+    (repo / "AGENTS.local.md").write_text("root local rules")
+    (repo / "CLAUDE.local.md").write_text("ignored: AGENTS.local.md wins in the same directory")
+    (repo / "pkg" / "CLAUDE.local.md").write_text("pkg local rules")
     files = session.project_files(sub)
-    assert [f.read_text() for f in files] == ["root rules", "pkg rules", "mod rules"]
+    assert [f.read_text() for f in files] == ["root rules", "root local rules", "pkg rules", "pkg local rules",
+                                              "mod rules"]
     block = session.context_block(sub)
     assert block.startswith("<context>\n<environment>\ncwd: ") and "git repository:" in block
-    assert block.index("root rules") < block.index("pkg rules") < block.index("mod rules")
+    assert block.index("root rules") < block.index("root local rules") < block.index("pkg rules") \
+        < block.index("pkg local rules") < block.index("mod rules")
     assert "ignored" not in block
+    assert "root local rules" not in session.context_block(sub, project=False)
 
 
 def test_sessions_are_listed_per_directory_most_recent_first(tmp_path):
