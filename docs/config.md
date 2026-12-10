@@ -38,7 +38,7 @@ replaced by defaults and never written over.
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
-| `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data |
+| `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
@@ -254,7 +254,8 @@ A model may return nothing when no natural follow-up is implied; suggestions are
 
 ### Optional context compaction
 
-Context remains model-managed by default: Freehand does not summarize or remove history automatically.
+Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. The one
+exception is a last-resort fallback, described below, for a context that would no longer fit the model's window.
 To opt into rolling automatic summaries, use **Settings → Context** in the browser or desktop app, or add this
 object to `~/.freehand/config.json` for new sessions:
 
@@ -290,6 +291,12 @@ their results. If a long task must be split, its early messages get a separate s
 tools and cannot receive live steering; messages typed during it remain queued for the task. This works with
 Responses, Anthropic Messages and Chat Completions, including compatible gateways; it does not use a provider's
 native compact endpoint or automatically select a different model.
+
+**Fallback.** While `enabled` is `false`, Freehand still summarizes the same way as a last resort, but only when
+the context exceeds the model's window less `reserve_tokens` (`threshold_tokens` is ignored; without a known window,
+only an overflow error triggers it), or when the service reports an overflow. A turn that reaches that point would
+otherwise end as *context full*; a model that keeps its own context short never reaches it. Small models with short
+windows are the case it is for.
 
 Summaries are **lossy** and incur additional model usage, included in normal totals and marked as `compaction`
 in the model-call journal. Thinking blocks are excluded from summary input; each older tool result is limited

@@ -291,3 +291,8 @@ def test_write_settings_keeps_a_symlinked_config_linked(tmp_path):
     session.write_settings({"model": "linked"})
     assert link.is_symlink() and json.loads(target.read_text(encoding="utf-8")) == {"model": "linked"}
     assert not list(link.parent.glob(".config.json.*.tmp")) and not list(target.parent.glob("*.tmp"))
+
+
+def test_send_reasoning_setting_reaches_new_sessions(client):
+    session.save_setting("send_reasoning", True)
+    assert session.new_config(client.hub.cwd, interactive=True)["send_reasoning"] is True
