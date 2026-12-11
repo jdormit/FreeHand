@@ -649,14 +649,30 @@ def test_models_of_other_connections_are_offered_and_picking_one_moves_the_sessi
         update = peer.until(offers)["params"]["update"]
         names = {o["value"]: o["name"] for o in options(update["configOptions"])["model"]["options"]}
         assert names[value] == "other-m (Local)" and "fake-a" in names
-        bad = peer.response(peer.send("session/set_config_option",
-                                      {"sessionId": sid, "configId": "model", "value": "not-offered"}))
-        assert bad["error"]["code"] == -32602
+        for unknown in ("freehand-connection:zzz:other-m", "", " padded", 7):
+            bad = peer.response(peer.send("session/set_config_option",
+                                          {"sessionId": sid, "configId": "model", "value": unknown}))
+            assert bad["error"]["code"] == -32602
         got = peer.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": value})
         assert options(got["configOptions"])["model"]["currentValue"] == "other-m"
         cfg = json.loads((session.sessions_dir() / sid / "config.json").read_text())
         assert (cfg["connection_id"], cfg["provider"]) == ("b", "openai-chat")
         assert session.load_settings()["active_connection"] == "a"
+    finally:
+        srv.close()
+
+
+def test_a_model_id_that_is_not_offered_can_be_set(peers, tmp_path):
+    srv = FakeResponses([])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        got = peer.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "typed-m"})
+        model = options(got["configOptions"])["model"]
+        assert model["currentValue"] == "typed-m" and "typed-m" in [o["value"] for o in model["options"]]
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["model"] == "typed-m"
     finally:
         srv.close()
 

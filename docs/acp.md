@@ -96,6 +96,7 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/set_config_option`: the session's options, returned by `session/new` and `session/load` and updated with
   `config_option_update`. **Model** lists the models of the session's connection and of your other saved
   connections; picking another connection's model moves the session to it, as `/model` does in the terminal.
+  A model ID that is not listed is accepted too, for a client that lets you type one.
   **Reasoning effort** lists the efforts the model takes. A change made during a turn applies when the turn ends.
   **Trust this folder** is offered until the first prompt of a new session; see **Trust and permissions**.
 - `usage_update`: how full the context window is, at each model call and turn end, when `context_window` is known;

@@ -307,7 +307,10 @@ class Conversation:
 
     def set_option(self, key: Any, value: Any) -> list[dict[str, Any]]:
         option = next((o for o in self.config_options() if o["id"] == key), None)
-        if option is None or value not in [o["value"] for o in option["options"]]:
+        # A model ID may be typed, as after /model in the terminal: a service need not list all it serves.
+        typed = key == "model" and isinstance(value, str) and value.strip() == value != "" and \
+            not value.startswith(OTHER_CONNECTION)
+        if option is None or not typed and value not in [o["value"] for o in option["options"]]:
             raise RpcError(-32602, "Unknown configuration option or value.")
         if key == TRUST:
             self.set_trust(value == "trusted")
