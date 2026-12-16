@@ -763,3 +763,68 @@ def test_the_title_given_after_the_first_exchange_is_sent(peers, tmp_path):
                                                                  "title": "Greeting the agent"}}
     finally:
         srv.close()
+
+
+def test_a_session_another_acp_client_holds_is_followed_read_only(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 1.5; printf one")], [say("Finished there")]])
+    configure(srv)
+    try:
+        first = peers()
+        first.initialize()
+        sid = first.new(tmp_path)
+        asked = first.prompt(sid, "work elsewhere")
+        first.until(lambda m: m.get("method") == "session/update"
+                    and m["params"]["update"]["sessionUpdate"] == "tool_call")
+        second = peers()
+        second.initialize()
+        second.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert [u["content"]["text"] for u in updates(second, "user_message_chunk")] == ["work elsewhere"]
+        assert not updates(second, "tool_call")         # still running there: shown once it has its result
+        refused = second.response(second.prompt(sid, "from here"))["error"]
+        assert refused["code"] == -32000 and "another ACP client" in refused["message"]
+        assert first.response(asked)["result"] == {"stopReason": "end_turn"}
+        second.until(lambda m: m.get("method") == "session/update"
+                     and "Finished there" in str(m["params"]["update"].get("content", "")))
+        assert [u["status"] for u in updates(second, "tool_call_update")] == ["completed"]
+        assert len(updates(second, "tool_call")) == 1
+        assert len(srv.requests) == 2
+    finally:
+        srv.close()
+
+
+def test_a_session_running_headless_is_followed_and_taken_up_once_it_ends(peers, tmp_path):
+    srv = FakeResponses([[say("Ready")], [call("bash", 1, command="sleep 1.5; printf two")], [say("Headless done")],
+                         [say("Back here")]])
+    configure(srv)
+    try:
+        first = peers()
+        first.initialize()
+        sid = first.new(tmp_path)
+        assert first.response(first.prompt(sid, "start"))["result"] == {"stopReason": "end_turn"}
+        first.close()
+        env = {k: v for k, v in os.environ.items()
+               if not any(s in k for s in ("TOKEN", "API_KEY", "SECRET", "FREEHAND_SESSION"))}
+        env["ACP_TEST_KEY"] = "offline-test"
+        headless = subprocess.Popen([sys.executable, "-m", "freehand", "--resume", sid, "-p", "run headless"],
+                                    cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10
+        while not session.running(session.sessions_dir() / sid):
+            assert time.monotonic() < deadline and headless.poll() is None, headless.stderr.read()
+            time.sleep(.05)
+        peer = peers()
+        peer.initialize()
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        refused = peer.response(peer.prompt(sid, "too early"))["error"]
+        assert refused["code"] == -32000 and "another Freehand process" in refused["message"]
+        assert headless.wait(15) == 0, headless.stderr.read()
+        peer.until(lambda m: m.get("method") == "session/update"
+                   and "Headless done" in str(m["params"]["update"].get("content", "")))
+        said = [u["content"]["text"] for u in updates(peer, "user_message_chunk")]
+        assert said == ["start", "run headless"]
+        assert len(updates(peer, "tool_call")) == 1
+        assert peer.response(peer.prompt(sid, "continue"))["result"] == {"stopReason": "end_turn"}
+        assert "Back here" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
+        user_turns = [m for m in srv.requests[-1]["input"] if m.get("role") == "user"]
+        assert len(user_turns) >= 3                     # the headless turn was taken up before this one
+    finally:
+        srv.close()

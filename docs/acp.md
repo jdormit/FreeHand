@@ -90,6 +90,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
 - `session/resume`: like `session/load`, without replaying the history.
+- A session whose turn another Freehand process is running (the terminal, the browser, `freehand -p`) can be loaded:
+  the client gets that turn's messages and finished commands as they happen. A prompt is refused with `-32000` until
+  the turn ends. A session another ACP client has open loads read-only: what that client does is shown, and prompts
+  are refused with `-32000` for as long as the connection lasts.
 - `session/list`: saved sessions, the most recently used first, 100 at a time (`nextCursor`); only those in `cwd`
   when it is given.
 - `session/close`: cancels the session's prompts and releases it, as closing the connection does for all of them.

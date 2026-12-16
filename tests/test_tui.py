@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import subprocess
 import sys
@@ -121,3 +122,38 @@ def test_replay_keeps_long_replies_and_pasted_context_tags(tmp_path):
     r = ui.Renderer(Console(file=buf, width=100))
     r.replay(cut)
     assert "not kept in the log" in buf.getvalue()
+
+
+def test_a_turn_running_in_another_process_is_followed_and_taken_up(tmp_path, monkeypatch):
+    import os
+    import threading
+    import time
+    monkeypatch.setattr(ui, "WATCH_EVERY_S", .05)
+    srv = FakeResponses([[call("bash", 1, command="sleep 1; printf from-there")], [say("Headless done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        out = io.StringIO()
+        app = ui.Interactive(d, tmp_path, console=Console(file=out, width=120, highlight=False),
+                             pt_output=DummyOutput())
+        threading.Thread(target=app.follow_elsewhere, daemon=True).start()
+        env = {k: v for k, v in os.environ.items() if "FREEHAND_SESSION" not in k}
+        headless = subprocess.Popen([sys.executable, "-m", "freehand", "--resume", d.name, "-p", "run there"],
+                                    cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10
+        while not app.elsewhere:
+            assert time.monotonic() < deadline and headless.poll() is None, headless.stderr.read()
+            time.sleep(.02)
+        assert "working in another Freehand process" in out.getvalue()
+        app.handle("from here")
+        assert app.prefill == "from here" and not app.busy
+        assert headless.wait(15) == 0, headless.stderr.read()
+        while app.elsewhere or "Done in another Freehand process" not in out.getvalue():
+            assert time.monotonic() < deadline + 10
+            time.sleep(.02)
+        shown = out.getvalue()
+        assert "run there" in shown and "Headless done" in shown and "Ran 1 shell command" in shown
+        assert shown.count("Headless done") == 1
+        assert any("Headless done" in json.dumps(item) for item in app.agent.items)   # taken up for the next turn
+    finally:
+        srv.close()

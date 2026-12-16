@@ -99,6 +99,7 @@ MCP_TIMEOUT_S = 30.0                                   # for a server to list it
 PERMISSION_KEYS = ("project_instructions",)
 DIFF_LINES = 400                                       # of /diff before it says how to narrow it
 REPLAY_STEPS = 40                                      # of a resumed session drawn at first (ctrl+o: all of them)
+WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IRREGULAR = {
     "being": "was", "beginning": "began", "breaking": "broke", "bringing": "brought", "building": "built",
     "buying": "bought", "catching": "caught", "choosing": "chose", "coming": "came", "cutting": "cut",
@@ -1306,6 +1307,7 @@ class Interactive:
         self.prompt: tui.InputArea | None = None
         self.worker: threading.Thread | None = None
         self.busy = False
+        self.elsewhere = False                           # another Freehand process runs a turn of this session
         self.stopping = False
         self.quit_requested = False
         self.turns_started = 0
@@ -1665,6 +1667,7 @@ class Interactive:
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
+        threading.Thread(target=self.follow_elsewhere, name="freehand-elsewhere", daemon=True).start()
         try:
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
@@ -1702,6 +1705,63 @@ class Interactive:
             if r.expanded and g is not None and g.block is not None and g.printed and r.tool_file \
                     and g.calls and g.calls[-1]["result"] is None:
                 g.block.changed()
+
+    def shown_entries(self) -> list[dict[str, Any]]:
+        return [e for e in export.timeline(self.dir) if e["kind"] not in ("step", "shared", "refusal")]
+
+    def follow_elsewhere(self) -> None:
+        """Show a turn another Freehand process runs in this session (`freehand -p`, the browser, an editor) as it
+        goes, like the browser does (control.Controller.watch): each step once it is done, then the end of the turn,
+        whose transcript this agent takes up so the next message goes on from it. The session's lock is looked at only
+        when the journal grew or that turn was running: a look takes the lock for a moment, and a turn starting
+        elsewhere in that moment would be refused."""
+        journal = self.dir / "log" / "journal.jsonl"
+
+        def size() -> int:
+            try:
+                return journal.stat().st_size
+            except OSError:
+                return 0
+
+        seen, shown, own = size(), len(self.shown_entries()), False
+        while True:
+            time.sleep(WATCH_EVERY_S)
+            if self.busy:
+                own = True
+                continue
+            grown = size()
+            if own:                                      # this process's own turn is on screen already
+                seen, shown, own = grown, len(self.shown_entries()), False
+                continue
+            if grown == seen and not self.elsewhere:
+                continue
+            with self.queue_lock:
+                if self.busy:
+                    continue
+                was, now = self.elsewhere, session.running(self.dir)
+                if grown == seen and now == was:
+                    continue
+                try:
+                    entries = self.shown_entries()
+                except (OSError, ValueError):            # a line half written as it was read: looked at again
+                    continue
+                seen, self.elsewhere = grown, now
+                new = entries[min(shown, len(entries)):]
+                if now and new and new[-1].get("result", True) is None and not new[-1].get("stopped"):
+                    new = new[:-1]                       # a command still running there: shown once it is done
+                shown = min(shown, len(entries)) + len(new)
+                r = self.renderer
+                if now and not was:
+                    r.notice("This session is working in another Freehand process; its turn is shown here as it "
+                             "goes. Send your message once it ends.")
+                for e in new:
+                    r.replay(e)
+                if was and not now:
+                    r.end_group()
+                    if r.in_turn:
+                        r.close_turn(Text.assemble(("✓ ", "ok"), ("Done in another Freehand process", "dim")))
+                    self.agent.sync()
+            self.refresh()
 
     def loop(self, patch_stdout: Any) -> int:
         assert self.prompt is not None
@@ -1823,6 +1883,11 @@ class Interactive:
             return None
         model_text, images, labels, problems = self.compose(model_text or text)
         with self.queue_lock:
+            if self.elsewhere and not self.busy:
+                self.prefill = text
+                self.renderer.notice("The model is working on this session in another Freehand process; your "
+                                     "message is back in the input. Send it once that turn ends.", "warn")
+                return None
             if self.busy:
                 if images:
                     self.renderer.notice("Images go with a new message once the model is done (esc stops it); your "

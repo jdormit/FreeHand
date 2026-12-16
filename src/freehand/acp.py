@@ -27,6 +27,10 @@ TRUST = "trust"
 OTHER_CONNECTION = "freehand-connection:"
 DEFERRED = object()     # a request answered later, from another thread
 LIST_PAGE = 100
+BUSY_ELSEWHERE = ("Session is running in another Freehand process; the prompt was not sent. Its turn is shown "
+                  "here as it goes; send again once it ends.")
+READ_ONLY = ("This session is open in another ACP client. It can be read here, with what that client does as it "
+             "happens; send prompts from that client, or close it there first.")
 
 
 class RpcError(Exception):
@@ -90,8 +94,10 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
 
 
 class Conversation:
-    def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
+    def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker | None, write: Callable[[dict], None]):
+        # No broker: another ACP client has this session open, and this one only follows what it does.
         self.ctl, self.broker, self.write = ctl, broker, write
+        self.shown = 0                      # history entries the client has, for following another process's turn
         self.lock = threading.RLock()
         self.active = False
         self.cancelled = False
@@ -135,6 +141,9 @@ class Conversation:
             self.update(sessionUpdate="session_info_update", title=event["title"])
             return
         with self.lock:
+            if event["type"] == "external":
+                self.follow(event["history"], done=not self.ctl.elsewhere)
+                return
             if not self.active:
                 return
             kind = event["type"]
@@ -155,6 +164,7 @@ class Conversation:
                 self.tool = None
             elif kind == "turn_end":
                 self.status = event["status"]
+                self.shown = len(control.history(self.ctl.dir))   # this turn's own entries are not followed again
                 self.usage()
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
@@ -182,6 +192,8 @@ class Conversation:
         self.update(sessionUpdate="usage_update", **update)
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
+        if self.broker is None:
+            raise RpcError(-32000, READ_ONLY)
         text, images = self.message(blocks)
         with self.lock:
             if session.credentials_problem(self.ctl.agent.cfg):
@@ -189,6 +201,8 @@ class Conversation:
             if self.active:
                 self.waiting.append((rid, text, images, finish))
                 return
+            if self.ctl.locked_elsewhere():
+                raise RpcError(-32000, BUSY_ELSEWHERE)
             self.active = True
         try:
             self.start(rid, text, images, finish)
@@ -219,8 +233,7 @@ class Conversation:
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
                         # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
-                        reply = {"error": {"code": -32000, "message": "Session is running in another Freehand "
-                                                                      "process; the prompt was not sent."}}
+                        reply = {"error": {"code": -32000, "message": BUSY_ELSEWHERE}}
                     elif self.cancelled or self.status == "interrupted":
                         reply = {"result": {"stopReason": "cancelled"}}
                     elif self.status in reasons:
@@ -375,24 +388,42 @@ class Conversation:
             self.cancel_done.clear()
         try:
             self.ctl.interrupt()
-            self.broker.cancel()
+            if self.broker:
+                self.broker.cancel()
         finally:
             self.cancel_done.set()
 
     def replay(self) -> None:
-        for event in control.history(self.ctl.dir):
-            kind = event["type"]
-            if kind in ("user", "assistant", "thought"):
-                self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
-                           "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
-                for name in event.get("pictures", []):
-                    data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
-                    self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
-                                                                            "data": base64.b64encode(data).decode()})
-            elif kind == "tool":
-                self.start_tool(event)
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+        with self.lock:
+            self.follow(control.history(self.ctl.dir), done=not self.ctl.elsewhere)
+
+    def follow(self, history: list[dict[str, Any]], done: bool) -> None:
+        """Send the entries of *history* the client does not have yet. While another process runs the turn, a
+        command still running there waits until it has its result: a tool call is shown once, finished."""
+        if len(history) < self.shown:       # rewound elsewhere: what the client has stays, new entries follow
+            self.shown = len(history)
+        new = history[self.shown:]
+        if not done and new and new[-1]["type"] == "tool" and not new[-1].get("done"):
+            new = new[:-1]
+        self.shown += len(new)
+        for event in new:
+            self.show(event)
+        if new and done:
+            self.usage()
+
+    def show(self, event: dict[str, Any]) -> None:
+        kind = event["type"]
+        if kind in ("user", "assistant", "thought"):
+            self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
+                       "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
+            for name in event.get("pictures", []):
+                data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
+                self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
+                                                                        "data": base64.b64encode(data).decode()})
+        elif kind == "tool":
+            self.start_tool(event)
+            self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
+            self.tool = None
 
     def close(self) -> None:
         self.cancel()
@@ -402,7 +433,8 @@ class Conversation:
             self.ctl.tail.set()
         if self.finished:
             self.finished.join(10)
-        self.broker.close()
+        if self.broker:
+            self.broker.close()
         self.ctl.listeners.remove(self.event)
 
 
@@ -626,12 +658,16 @@ class Server:
                 del self.sessions[sid]
         else:
             directory = session.create(cwd, interactive=True, overrides=self.overrides)
-        broker = acp_mcp.Broker(directory, specs)
         try:
+            broker: acp_mcp.Broker | None = acp_mcp.Broker(directory, specs)
+        except acp_mcp.SessionHeld:
+            if not load:
+                raise
+            broker = None                   # read only: what that client does is followed here
+        try:
+            # A turn another Freehand process is running is followed (Controller.watch) until it ends; a prompt
+            # sent meanwhile is refused, as in the browser and the terminal.
             ctl = control.Controller(directory, cwd)
-            if ctl.locked_elsewhere():
-                ctl.closed = True
-                raise RpcError(-32000, "Session is running in another Freehand process.")
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
@@ -643,12 +679,15 @@ class Server:
             conv = Conversation(ctl, broker, self.write)
             if load and replay:
                 conv.replay()
+            elif load:
+                conv.shown = len(control.history(directory))     # the client has the session already
             self.sessions[directory.name] = conv
         except Exception:
             if "ctl" in locals():
                 ctl.closed = True
                 ctl.suggestions.cancel()
-            broker.close()
+            if broker:
+                broker.close()
             raise
         then.append(conv.announce)
         options = {"configOptions": conv.config_options()}

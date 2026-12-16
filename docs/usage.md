@@ -191,7 +191,9 @@ freehand web --no-open --port 8123
 ```
 
 These are the same sessions as in the terminal: one started here continues there with `freehand --resume`, and the
-other way round. The page is its own interface, not the terminal's redrawn.
+other way round. The page is its own interface, not the terminal's redrawn. A session can be open in several
+places at once, but only one runs a turn at a time: the others show that turn's steps as they finish and take your
+message once it ends. This covers a `freehand -p` run and an editor over ACP too.
 See also the [interface controls guide](web-ui.md) for previews, code wrapping and panel shortcuts:
 
 - **Conversations.** Use `+` beside **Conversations** to start without a project, or choose **No project** from
