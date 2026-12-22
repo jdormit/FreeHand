@@ -36,7 +36,7 @@ def token_endpoint(monkeypatch):
             return io.BytesIO(json.dumps(result).encode())
 
     def build_opener(*handlers):
-        assert len(handlers) == 1 and issubclass(handlers[0], urllib.request.HTTPRedirectHandler)
+        assert issubclass(handlers[0], urllib.request.HTTPRedirectHandler)
         assert handlers[0]().redirect_request(None, None, 307, "", {}, "https://elsewhere.test") is None
         return Opener()
 

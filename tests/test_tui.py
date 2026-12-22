@@ -157,3 +157,12 @@ def test_a_turn_running_in_another_process_is_followed_and_taken_up(tmp_path, mo
         assert any("Headless done" in json.dumps(item) for item in app.agent.items)   # taken up for the next turn
     finally:
         srv.close()
+
+
+def test_no_image_hint_does_not_suggest_mac_shortcuts_on_windows(monkeypatch):
+    from types import SimpleNamespace
+    messages = []
+    monkeypatch.setattr(inputs, 'clipboard_image', lambda: None)
+    monkeypatch.setattr(ui, 'sys', SimpleNamespace(platform='win32'))
+    assert ui.Interactive.paste_image(SimpleNamespace(flash=messages.append)) is None
+    assert 'Cmd' not in messages[0] and 'image' in messages[0]

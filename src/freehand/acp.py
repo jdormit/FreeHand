@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
+from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -350,7 +351,7 @@ class Conversation:
         """Recorded for the folder, as the terminal records its answer, and used by this session."""
         session.set_trust(self.ctl.cwd, trusted)
         path = self.ctl.dir / "config.json"
-        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg = json.loads(osutil.read_text(path))
         cfg["project_instructions"] = trusted
         session._atomic_write_json(path, cfg)
         self.ctl.agent.cfg["project_instructions"] = trusted
@@ -647,7 +648,7 @@ class Server:
             directory = session.sessions_dir() / sid
             if directory.is_symlink() or not (directory / "config.json").is_file():
                 raise RpcError(-32602, "Session not found.")
-            config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            config = json.loads(osutil.read_text((directory / "config.json")))
             if Path(config["workdir"]).resolve() != cwd:
                 raise RpcError(-32602, "cwd does not match the saved session directory.")
             old = self.sessions.get(sid)
